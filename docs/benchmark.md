@@ -1,0 +1,549 @@
+# spoolith ベンチマーク基盤 設計
+
+目的は 3 つある。
+
+1. 性能の「回帰」を早く検知する（PR 単位、または日単位）。
+2. スループット以外の観点（CPU 使用率、メモリ、レイテンシ分布、flush の挙動）を継続的に記録する。
+3. 結果を時系列で可視化し、どの commit で変わったかを追えるようにする。
+
+結論を先に書くと、**「CI でノイズに強い指標だけを見る層」と「固定マシンで本番に近い指標を見る層」に分ける**。GitHub-hosted runner の上で wall-clock のスループットを時系列に並べることはしない。
+
+---
+
+## 1. 現状の整理
+
+`benches/throughput.rs`（`harness = false` の自前ハーネス）:
+
+- ケース: `source`（direct / channel）× `sync`（data / none）× `crc`（none / record）× payload（16 / 64 / 256 / 1024 B）。
+- 各ケースを固定時間、**スロットリング無し**で回し、`appends/s`、`MiB/s`、`ns/append`（wall-clock の平均）、`stalled`（runway が一杯だった回数）を表で出す。
+- 1 ケース 1 回だけ実行。出力は人間向けの表のみ。
+
+### 1.1 補足できていない観点
+
+優先度:
+
+- **P0**: 最初に入れる。CPU 使用率とメモリ使用量は必須の観点で、再現性の情報はすべての比較の前提になる。
+- **P1**: P0 の後すぐ。回帰検知や flush の調整に効く。
+- **P2**: 必要になった時点か、依存する実装（Step 4b など）が入ってから。
+
+| 優先度 | 観点 | なぜ必要か | 現状 |
+|---|---|---|---|
+| P0 | **ring thread の CPU 使用率** | 本番では入力レートは固定で、問題になるのは「そのレートを捌くのに ring thread を何 % 使うか」。スロットリング無しのベンチでは ring thread は常に 100 % 近くになり、この値は出ない | 無し |
+| P0 | **flush thread / producer thread の CPU** | buffered I/O の pwrite は user→page cache のコピーを flush thread で行う（§11）。sys 時間が支配的になりうる。計測の仕組みは ring thread と共通 | 無し |
+| P0 | **メモリ使用量** | RSS は「M·S + 小さな固定分」で、D（最大 256 GB）にも時間にも依存しないはず。これを継続的に確認したい | 無し |
+| P0 | **再現性の情報** | 繰り返し回数、ばらつき、マシン情報（CPU、kernel、FS、device）。これが無いと他の指標を比較できない | 無し |
+| P1 | **hot path の heap 割り当て** | direct の append は 0 alloc であるべき。channel では producer 側で 1 alloc/msg（§11 の allocator の注意） | 無し |
+| P1 | **レイテンシ分布** | 平均 `ns/append` では、slow path（セグメント境界、stall）のジッタが見えない | 平均のみ |
+| P1 | **flush の挙動** | 1 flush のサイズ・所要時間（p50 / p99 / p99.9）、fsync 回数、group commit の効き。§12.6 で計測項目として挙げている | 無し |
+| P2 | **append → durable の遅延** | `flush_interval` を守れているか。SyncMode / ディスクの違いが最も出る指標。正確に取るには Step 4b が要る | 無し |
+| P2 | **write amplification** | 1 flush ごとに 4 KiB のヘッダを書く。小さい flush が多いと効く | 無し |
+| P2 | **recovery 時間** | `Ring::open` の時間（clean / dirty shutdown、warm_segments） | 無し |
+| P2 | **reader** | `read_with` / `read_batch_with` のスループット、reader 数による writer への影響（§12.6） | 無し（Step 4a 以降で可能） |
+| P2 | **長時間の安定性（soak）** | RSS・スループットのドリフト、page cache の Dirty 量の推移 | 無し |
+
+### 1.2 計測方法の方針
+
+#### CPU（スレッド別）
+
+- 自分で作るスレッド（`ring`, `producer`）は、そのスレッド内で開始時と終了時に `getrusage(RUSAGE_THREAD)` を取る。user / sys 時間と、voluntary / involuntary context switch が取れる。
+- crate 内部のスレッド（`ring-flush`）は外から読む。`/proc/self/task/*/comm` が `ring-flush` の tid を探し、`/proc/self/task/<tid>/schedstat` の第 1 フィールド（on-CPU 時間、ns 精度）と `stat` の utime / stime（tick 精度、user / sys の比率用）を読む。
+- いずれも Linux 専用の API なので、ベンチ全体を Linux 専用にする（§3.4）。
+- 報告する値:
+  - `cpu_util = cpu_time / wall_time`（固定レートのシナリオで意味がある）
+  - `cpu_ns_per_append = cpu_time / appends`（スロットリング無しのシナリオで意味がある。wall-clock より scheduler の影響を受けにくい）
+
+#### メモリ
+
+- RSS: `/proc/self/status` の `VmRSS`（定常値、ケース中に一定間隔でサンプル）と `VmHWM`（ピーク）。ケースごとに別プロセスで走らせないと HWM がリセットされないので、ハーネスは**ケースごとに子プロセスとして自分自身を起動する**（§3.1）。
+- heap: ベンチバイナリにだけ、件数とバイト数を数える `#[global_allocator]`（`System` の薄い wrapper、`AtomicU64` で数える）を入れる。`allocs_per_append` と、ケース中の live bytes の最大を出す。crate 本体には入れない。
+- page cache（任意）: buffered I/O では dirty page が process の外に溜まる。`/proc/meminfo` の `Dirty` / `Writeback` をサンプルする。コンテナで動かすなら cgroup の `memory.stat`（`file_dirty`）の方が正確で、`systemd-run --scope -p MemoryAccounting=yes` で 1 ケースを cgroup に入れて読む。
+
+#### レイテンシ
+
+- 1 append は数 ns〜数十 ns なので、1 件ごとに `Instant::now()` を呼ぶと計測自体が支配的になる。**256 件のバッチ単位**で時間を取り、HDR histogram（dev-dependency に `hdrhistogram`）に入れる。バッチ内に slow path（セグメント境界、stall）があればその分が裾に出る。
+- stall の待ち時間（`try_append` が失敗してから `append().await` が返るまで）は別の histogram にする。
+- append → durable: Step 4b（`Visibility::Durable` の reader が flush 完了で起きる）が入ったら、「サンプリングした append の時刻」と「その位置を Durable reader が観測した時刻」の差で取る。それまでは flush レイテンシ + `flush_interval` で近似する。
+
+#### flush の統計（crate 側に計測点が要る）
+
+flush の回数・サイズ・所要時間は ring の外からは正確に取れない。そこで crate に統計を持たせる。通常の利用では要らない機能なので、**cargo feature `metrics` の裏に置き、既定では無効にする**:
+
+```toml
+[features]
+metrics = []
+
+[[bench]]
+name = "scenarios"
+harness = false
+required-features = ["metrics"]
+```
+
+```rust
+#[cfg(feature = "metrics")]
+pub struct RingStats {
+    pub flushes: u64,
+    pub flushed_bytes: u64,      // データのみ
+    pub header_bytes: u64,       // write amplification の計算用
+    pub flush_failures: u64,
+    pub stalls: u64,
+    pub stall_nanos: u64,
+    pub driver_wakeups: u64,
+    /// submit から complete までの時間の log2 histogram（固定長配列、alloc なし）
+    pub flush_latency: [u64; 40],
+}
+
+#[cfg(feature = "metrics")]
+impl Ring { pub fn stats(&self) -> RingStats }
+```
+
+- feature が無効なときは、計測用のフィールドも `Instant::now()` の呼び出しもコンパイルされない（本番のビルドにコストを一切残さない）。計測点は `#[cfg(feature = "metrics")]` を付けた小さな関数（`stats::on_flush_complete(..)` など）にまとめ、`core.rs` / `ring.rs` に cfg が散らばらないようにする。
+- feature が有効なときも、更新は **flush 1 回につき 1 回**（`prepare_flush` / `complete_flush` の中）と stall 時だけで、per-record の hot path には触れない。
+- ring thread 内の `Cell` で持つ。他 thread から読みたくなったら Step 4e の atomic mirror に載せる。
+- `metrics` を使うベンチ（F を含む `scenarios`）は `required-features` で指定する。`cargo bench --features metrics` で実行し、feature 無しの `cargo bench` では skip される。
+- 既存の `throughput` は feature 無しでも動くようにしておく（feature 有無で T の数値を比べれば、計測点のオーバーヘッドも確認できる）。
+- CI の lint / test に `--features metrics` の組み合わせを足し、feature 有効時のビルドが壊れないようにする。
+
+#### I/O
+
+- `/proc/self/io` の `write_bytes`（block 層に送られたバイト数）と `syscw` を前後で取る。`write_bytes / payload_bytes` が write amplification。
+- fsync の回数は `RingStats::flushes`（1 flush = 1 fdatasync、`metrics` feature が要る）。
+
+---
+
+## 2. シナリオ
+
+既存の throughput はそのまま残し、シナリオを足す。すべて同じハーネスで動かし、同じ JSON 形式で出す。
+
+優先度は §1.1 と同じ基準。RSS と CPU はシナリオ M / R の専用項目ではなく、**すべてのシナリオで共通に取る**（P0 の観点はまず T と R で満たす）。
+
+| 優先度 | ID | シナリオ | 主な指標 | 頻度 |
+|---|---|---|---|---|
+| P0 | T | **throughput**（既存を拡張）。スロットリング無し | appends/s、MiB/s、cpu_ns_per_append、RSS、stalls | 全層 |
+| P0 | R | **fixed-rate**。CAN 想定の 21 B を 10k / 100k / 1M rec/s で流す（producer がトークンバケットで送る）。`flush_interval` は 10 ms / 1 s の 2 通り | **ring / flush / producer の CPU 使用率**、RSS、append バッチのレイテンシ p50 / p99 / p99.9 / max、context switch | 固定マシン |
+| P1 | M | **memory**。M·S を 16 MiB / 256 MiB / 1 GiB、D を M の 4 倍 / 64 倍で開き、R の 100k rec/s を流す | RSS 定常値と HWM（M·S との差分）、D に依存しないこと、heap live bytes、allocs_per_append | 固定マシン |
+| P1 | F | **flush profile**。T と R の中で `RingStats` を集計したもの（`metrics` feature） | flush サイズ分布、flush レイテンシ分布、flush/s | 固定マシン |
+| P1 | I | **instruction count**（§4.2）。I/O 無し・単一スレッドの区間 | 命令数、推定サイクル | PR |
+| P2 | O | **open / recovery**。clean shutdown 後と、kill（SIGKILL）後に `Ring::open` | open の所要時間、warm_segments ごとの差 | 固定マシン |
+| P2 | D | **reader**（Step 4a 以降、待機は 4b 以降）。reader 0 / 1 / 4 本で T と R | read のスループット、writer の appends/s と CPU への影響、append → durable（Durable reader で計測） | 固定マシン |
+| P2 | S | **soak**。R の 100k rec/s を 30 分 | RSS・スループット・flush レイテンシのドリフト、Dirty の推移 | 週次 |
+
+write amplification（P2）は F に `/proc/self/io` の値を足すだけなので、F と同時に入れてもよい。
+
+計測の共通ルール:
+
+- 各ケースは warmup（既定 0.5 s、計測しない）の後に本計測。
+- 既定で 5 回繰り返し、**median** を代表値にし、min / max / 標準偏差も残す。
+- ケースごとに新しいファイル（既存と同じ）、新しい子プロセス。
+
+---
+
+## 3. ハーネスの構成
+
+criterion / divan は使わない。どちらも「関数を何度も呼んで 1 回の時間を出す」形で、マルチスレッド・固定時間・プロセス単位のメモリ計測と合わないため。自前ハーネスを拡張する。
+
+### 3.1 ファイル構成
+
+```
+benches/
+  throughput/          # T。main.rs は OS の切り替え（§3.4）だけで、本体は bench.rs
+    main.rs  bench.rs
+  scenarios/           # R / M / O / D / S（harness = false、throughput と同じ構成）
+  instructions/        # §4.2 の instruction count（iai-callgrind 系）
+  common/              # 各ベンチから #[path = "../common/mod.rs"] で読み込む
+    mod.rs             # Case trait、CLI、繰り返し、子プロセス起動、表 / JSON 出力
+    cpu.rs             # スレッド別 CPU（getrusage / procfs）
+    mem.rs             # RSS サンプラ、counting allocator
+    hist.rs            # HDR histogram のまとめ
+    env.rs             # マシン情報の収集
+scripts/bench/
+  run.sh               # 固定マシン用: 環境チェック → 実行 → JSON 生成
+  compare.py           # 2 つの JSON の比較（A/B、前回比）
+  nightly.sh           # 方式 B の定期実行の入口（§5.4）
+  publish.sh           # 結果用リポジトリへ push（§5.4）
+  fingerprint.sh       # マシンのハードウェア fingerprint（§5.2）
+```
+
+### 3.2 CLI
+
+既存の `-- [SECONDS] [DIR]` は残し、オプションを足す:
+
+```
+cargo bench --bench scenarios -- \
+  --filter 'fixed-rate/*' --repeat 5 --seconds 5 --dir /mnt/nvme/bench \
+  --format json --out target/bench/result.json
+```
+
+- `--filter`: ケース名の glob（ケース名は `scenario/source/payload/sync/crc/...` の形で一意にする）。
+- `--child <case>`: 内部用。親が自分自身をこの引数で起動し、1 ケースだけ実行して JSON を stdout に返す。
+- `--quick`: CI 用。秒数と繰り返しを減らす。
+
+### 3.3 出力形式
+
+1 回の実行で 1 つの JSON。生データとしてそのまま結果用リポジトリに置き、可視化ページ（§5.3）はこれを直接読む。
+
+```json
+{
+  "schema": 1,
+  "commit": "45ea514…",
+  "timestamp": "2026-11-28T03:00:00Z",
+  "env": {
+    "machine": "nvme-01",
+    "cpu": "AMD Ryzen 9 7950X", "cores": 16, "governor": "performance", "smt": false,
+    "kernel": "6.8.0-…", "fs": "ext4 (noatime)", "device": "Samsung 990 PRO",
+    "rustc": "1.91.0", "profile": "bench"
+  },
+  "cases": [
+    {
+      "name": "fixed-rate/channel/21B/data/none/100k/10ms",
+      "repeat": 5,
+      "metrics": {
+        "appends_per_sec":     { "median": 100000, "min": 99990, "max": 100010, "stddev": 7 },
+        "ring_cpu_util":       { "median": 0.083, "unit": "ratio" },
+        "flush_cpu_util":      { "median": 0.041, "unit": "ratio" },
+        "append_batch_p99_ns": { "median": 2100 },
+        "flush_latency_p99_us":{ "median": 640 },
+        "rss_steady_bytes":    { "median": 18350080 },
+        "rss_over_ring_bytes": { "median": 1572864 },
+        "allocs_per_append":   { "median": 1.0 },
+        "write_amplification": { "median": 1.004 }
+      }
+    }
+  ]
+}
+```
+
+---
+
+### 3.4 対応 OS
+
+当面ベンチは **Linux 専用**にする。CPU（`RUSAGE_THREAD`、procfs）、メモリ（`/proc/self/status`）、I/O（`/proc/self/io`）の計測が Linux の API に依存し、macOS の fsync（F_FULLFSYNC）の数値は比較に使えないため（設計 §7.6）。
+
+実装時のルール:
+
+- 各ベンチはディレクトリ形式（`benches/<name>/main.rs`）にし、`main.rs` で `common` とベンチ本体のモジュールを `#[cfg(target_os = "linux")]` 付きで読み込む。こうすると cfg は `main.rs` の数行だけで済む。ベンチでだけ使う依存（`serde_json` など）は `[target.'cfg(target_os = "linux")'.dev-dependencies]` に置く。
+- Linux 以外では、各ベンチの `main` を「Linux 専用であることを表示して非 0 で終了する」実装に差し替える:
+
+  ```rust
+  #[cfg(not(target_os = "linux"))]
+  fn main() {
+      eprintln!("this benchmark runs on Linux only");
+      std::process::exit(1);
+  }
+  ```
+
+- `compile_error!` にはしない。macOS の開発機や CI の macOS job で `cargo clippy --all-targets` / `cargo build --all-targets` を実行するとベンチもビルドされるので、`compile_error!` だとそれらが壊れる。実行時のエラーにして、ビルドだけは通るようにする。
+- crate 側の `metrics` feature は OS に依存しない（`Instant` と `Cell` だけを使う）ので、cfg は付けない。
+- macOS で計測したい場合は、Linux の VM / コンテナで動かす（ただし VM の数値は固定マシンの数値と比べない）。
+
+## 4. CI で回すことの是非
+
+### 4.1 GitHub-hosted runner の問題
+
+- **CPU が固定されない**: 同じ `ubuntu-latest` でも、実行ごとに CPU の世代・クロックが違う VM に当たる。
+- **noisy neighbor**: 共有ホストなので、同じ VM 内でも数 % 〜数十 % 揺れる。
+- **ディスクが最も不安定**: ネットワーク越しの managed disk で、fdatasync のレイテンシは桁で変わることがある。`sync=data` の数値は事実上比較できない。
+- **macOS runner**: F_FULLFSYNC で Linux と桁が違う（設計 §7.6）。比較には使わない。
+
+したがって、GitHub-hosted runner で「wall-clock の絶対値」を時系列に並べる、あるいはそれで PR を落とすのは**やらない**。
+
+### 4.2 回避策
+
+ノイズの原因ごとに対策を変える。
+
+| 手法 | 消せるノイズ | 消せないもの | 用途 |
+|---|---|---|---|
+| **instruction count**（Valgrind / Callgrind。`iai-callgrind`、導入時に最新の名称と版を確認する） | CPU の違い、noisy neighbor のほぼ全部。ばらつきは 1 % 未満 | I/O、マルチスレッドの相互作用、キャッシュ・分岐予測の実際の効果 | **PR で gate にできる唯一の指標** |
+| **同一 job 内の A/B 比較**（base と head を同じ runner で交互に複数回走らせ、比を見る） | runner ごとの CPU の違い | noisy neighbor（交互実行と繰り返しで薄める）、ディスク | PR に参考値をコメントする |
+| **I/O を外す**（`sync=none` + tmpfs `/dev/shm`） | ディスクのばらつき | CPU の揺れ | A/B 比較と組み合わせる |
+| **CPU 時間で正規化**（`cpu_ns_per_append`） | scheduler の待ち時間 | CPU の世代差 | A/B の補助指標 |
+| **固定マシン**（自宅・社内のベアメタル、self-hosted runner） | ほぼすべて（チューニング込み、§6） | — | **時系列の正、I/O を含む全指標** |
+| 外部サービス（CodSpeed、Bencher のベアメタル runner など） | CPU の違い | サービスの仕様に依存 | 固定マシンが用意できない場合の代替 |
+
+instruction count の対象（`benches/instructions.rs`）:
+
+- driver を動かさずに `Ring::try_append` を runway に収まる件数だけ呼ぶ（flush が起きないので決定的）。payload と `ChecksumMode` ごと。
+- `read_with` / `read_batch_with`（Step 4a）。
+- clean shutdown 済みのファイルに対する `Ring::open`（syscall の中身は数えられないが、recovery の user 空間の処理は数えられる）。
+- 公開 API で足りなければ、`#[doc(hidden)]` の `bench-internals` feature で `RingCore` と `SimStorage` を公開し、I/O 無しで flush の準備と完了、recovery の走査を測る。
+
+### 4.3 結論: 3 層に分ける
+
+| 層 | どこで | トリガ | 内容 | 判定 |
+|---|---|---|---|---|
+| **L1** | GitHub-hosted（ubuntu） | PR / push to master | instruction count（§4.2） | base 比 +3 % 超で fail（閾値は運用しながら調整） |
+| **L2** | GitHub-hosted（ubuntu） | PR（`bench` label が付いたとき）/ 手動 | T を `sync=none`、tmpfs、`--quick` で base と head を交互に 5 回ずつ。比と cpu_ns_per_append を PR にコメント | 判定しない（参考値） |
+| **L3** | 固定マシン | 毎日（master に新しい commit があるとき）/ 手動 | T / R / F / M / O / D を本番相当の設定と実ディスクで。週 1 回 S | 前回比・移動中央値比で警告（fail にはしない）、結果用リポジトリに記録（§5.2） |
+
+L1 と L2 は「この PR で遅くなったか」を見る。L3 は「傾向」と「I/O を含めた実際の性能」を見る。**時系列のグラフに載せるのは L3 と L1（命令数）だけ**にする。L2 は runner が毎回違うので時系列にしない。
+
+---
+
+## 5. 定期実行と可視化
+
+### 5.1 実行方式の選択
+
+固定マシンで定期実行するには 2 通りある。
+
+| 方式 | 長所 | 短所 |
+|---|---|---|
+| **B. cron + script**（固定マシンの systemd timer / cron が `scripts/bench/run.sh` と `publish.sh` を叩き、結果用リポジトリに push） | GitHub 側に runner を登録しない。準備が軽い。オフラインのマシンでも、後でまとめて push できる。マシンを足すのも設定ファイル 1 つで済む | 認証情報（deploy key）をマシンに置く。失敗の通知、任意 ref の計測、ログの保存を自前で用意する |
+| **A. self-hosted runner**（固定マシンを GitHub Actions の runner として登録し、`schedule` で起動） | 認証、ログ、手動実行（`workflow_dispatch`）、artifact を Actions がまとめて扱う | runner の登録と保守が要る。**公開リポジトリなので fork からの PR で任意コードが走る危険がある**（§5.6 の対策が必須） |
+
+**まず B で始める**。結果の形式（§3.3）と結果用リポジトリの配置（§5.2）は A でも同じにしておき、必要になったら A に移れるようにする。
+
+### 5.2 結果用リポジトリとマシンの識別
+
+結果は spoolith 本体とは**別のリポジトリ（例: `spoolith-bench`）**に置き、その main ブランチをそのまま GitHub Pages で公開する。
+
+- 書き込み用の deploy key はリポジトリ全体への書き込み権を持つので、本体と分ければ、固定マシンに置く鍵の権限を結果用リポジトリに閉じ込められる。
+- 固定マシンは spoolith 本体を公開 URL から clone するだけで、本体への書き込み権は要らない。
+
+配置。**各マシンは `machines/<id>/` の下にだけ書く**:
+
+```
+spoolith-bench/
+  index.html  app.js                 # 可視化ページ（§5.3、ビルド不要の静的ファイル）
+  machines.json                      # 登録済みのマシン一覧 [{ "id", "label", "registered" }]
+  machines/
+    nvme-01/
+      machine.json                   # ハードウェア情報と fingerprint（登録時に書く）
+      runs.json                      # 時系列の索引 [{ "commit", "timestamp", "path", "env", "alerts" }]
+      status.json                    # 最後の実行の成否（失敗の通知用、§5.4）
+      raw/2026/11/28-45ea514.json    # §3.3 の生データ
+    ryzen-sata-01/
+      ...
+  instructions/                      # L1（GitHub-hosted の命令数。github-action-benchmark が書く）
+```
+
+#### マシン ID
+
+- 各マシンに一度だけ設定ファイルを置く。`run.sh` はここからだけ ID を読み、§3.3 の `env.machine` に埋め込む。
+
+  ```sh
+  # /etc/spoolith-bench/machine.env
+  BENCH_MACHINE_ID=nvme-01
+  BENCH_MACHINE_LABEL="Ryzen 9 7950X / Samsung 990 PRO / ext4"
+  BENCH_RESULTS_REPO=git@github.com:mox692/spoolith-bench.git
+  BENCH_DIR=/mnt/bench
+  ```
+
+- ID は `^[a-z0-9][a-z0-9-]{0,31}$`。hostname は使わない（結果は公開されるので、hostname・IP・ユーザ名は JSON に入れない）。
+- **登録**: `publish.sh --register` を初回に一度だけ実行し、`machines/<id>/machine.json` と `machines.json` を書く。`machine.json` には CPU 型番、コア数、SMT、メモリ量、device 型番、FS を書き、それらから計算した **fingerprint**（sha256）を持たせる。
+- **ハードウェアが変わったら新しい ID にする**: publish のたびに fingerprint を計算し直し、登録時と違えば publish を拒否する。CPU やディスクを替えたのに同じ系列に数値が混ざるのを防ぐためで、新しい ID（`nvme-02` など）で登録し直す。
+- **ソフトウェアの変化は拒否しない**: kernel、rustc、governor などは毎回の `env` に記録し、可視化で変化点として表示する（§5.3）。
+
+### 5.3 可視化
+
+github-action-benchmark は Actions の中で動く前提で、グラフもマシンごとの別ページになり重ねて比較できない。B ではこれを使わず、`machines/*/runs.json` を読む小さな静的ページを置く（Chart.js か uPlot を CDN から読み込む。ビルドの手順は無し）。
+
+- **時系列**: ケース（`fixed-rate/channel/21B/...`）と指標（`ring_cpu_util` など）を選ぶと、**マシンごとに 1 本の線**を描く。横軸は master の commit 時刻。点には median、エラーバーに min / max を出す。
+- **表示切り替え: 絶対値 / 基準比**: マシンの性能が違うと絶対値の線は離れてしまうので、「各マシンの基準 commit（既定は表示範囲内の最初の run）を 1.0 とした比」でも表示できるようにする。こうすると「同じ commit で全マシンが同じ向きに動いたか」が分かる。
+- **commit を固定した比較**: commit を 1 つ選ぶと、その commit を計測した全マシンの値を棒グラフで並べる。
+- **変化点の表示**: `env` の kernel / rustc などが前回と違う run には縦線を引き、tooltip に差分を出す。数値の変化が自分のコードによるものか環境によるものかを見分けるため。
+- **警告**: `runs.json` の `alerts`（§7）がある点を強調表示する。`status.json` が失敗なら、マシン一覧に表示する。
+- L1（命令数）は GitHub-hosted の job から github-action-benchmark で `instructions/` に書き、トップページからリンクする。
+
+### 5.4 方式 B の実行と publish
+
+固定マシンでは systemd timer で毎日起動する:
+
+```ini
+# /etc/systemd/system/spoolith-bench.timer
+[Timer]
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+
+# /etc/systemd/system/spoolith-bench.service
+[Service]
+Type=oneshot
+User=bench
+EnvironmentFile=/etc/spoolith-bench/machine.env
+ExecStart=/home/bench/spoolith/scripts/bench/nightly.sh
+```
+
+`nightly.sh` が行うこと:
+
+1. spoolith を `git fetch` し、`origin/master` の sha が `runs.json` に既にあれば終了する（同じ commit を二度測らない）。
+2. ベンチ用の worktree をその sha に合わせ、`run.sh` を実行する（§6 の環境チェック込み）。
+3. `compare.py` で、同じマシンの直近の run と比べて `alerts` を作る（§7）。
+4. `publish.sh` で結果用リポジトリに push する。
+5. 失敗したら、それも `status.json` に書いて push する。
+
+```sh
+#!/usr/bin/env bash
+# scripts/bench/publish.sh [--register] <result.json>
+set -euo pipefail
+: "${BENCH_MACHINE_ID:?}" "${BENCH_RESULTS_REPO:?}"
+result=$1
+[[ $(jq -r .env.machine "$result") == "$BENCH_MACHINE_ID" ]] || { echo "machine id mismatch" >&2; exit 1; }
+sha=$(jq -r .commit "$result")
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+git clone --depth 1 "$BENCH_RESULTS_REPO" "$work"
+mdir="$work/machines/$BENCH_MACHINE_ID"
+[[ -f $mdir/machine.json ]] || { echo "not registered: run with --register" >&2; exit 1; }
+# hardware が登録時と違えば拒否する（新しい ID で登録し直す）
+[[ $(scripts/bench/fingerprint.sh) == $(jq -r .fingerprint "$mdir/machine.json") ]] \
+  || { echo "hardware changed: register a new machine id" >&2; exit 1; }
+dest="raw/$(date -u +%Y/%m/%d)-${sha:0:7}.json"
+mkdir -p "$(dirname "$mdir/$dest")" && cp "$result" "$mdir/$dest"
+python3 scripts/bench/compare.py --append-index "$result" "$dest" "$mdir/runs.json"
+git -C "$work" add -A
+git -C "$work" commit -m "bench: $BENCH_MACHINE_ID ${sha:0:7}"
+# 他のマシンと同時に push したときのため。書くのは自分の machines/<id>/ だけなので rebase は衝突しない
+for _ in 1 2 3; do
+  git -C "$work" push origin HEAD:main && exit 0
+  git -C "$work" pull --rebase origin main
+done
+exit 1
+```
+
+- 複数のマシンが同じリポジトリに push しても、各マシンが書くのは自分の `machines/<id>/` だけなので、競合するのは push の順番だけ（rebase で解決できる）。`machines.json` を書くのは `--register` のときだけ。
+- **任意の ref の計測**（回帰の二分探索）は `run.sh --ref <sha>` を手で実行し、publish はしない。結果は `compare.py` で手元で比べる。グラフに載せるのは master の定期実行だけにする。
+- 失敗の通知は、まずは `status.json` を可視化ページに表示するだけにする。issue を自動で起票するには token をマシンに置く必要があるので、必要になってから考える。
+
+### 5.5 方式 A に移る場合
+
+runner を登録できるようになったら、`nightly.sh` の 2〜4 を Actions の job（§5.7 の `full`）に移す。結果用リポジトリの配置とマシン ID はそのまま使い、push には結果用リポジトリ向けの fine-grained token を secret にして使う。
+
+### 5.6 self-hosted runner の安全策（方式 A）
+
+公開リポジトリでは必須:
+
+- ベンチ用 workflow のトリガは `schedule` / `workflow_dispatch` / `push`（master）だけにし、**`pull_request` と `pull_request_target` では self-hosted runner を使わない**。
+- runner に専用ラベル（`bench`）を付け、その label を使うのはこの workflow だけにする。
+- Settings → Actions で「fork からの PR の workflow 実行は承認制」を有効にする（他 workflow が誤って `bench` label を使った場合の保険）。
+- runner は専用ユーザで動かし、ベンチ用ディレクトリ以外への書き込み権を持たせない。秘密情報は置かない。
+
+### 5.7 workflow の骨子（方式 A に移った後）
+
+```yaml
+# .github/workflows/bench.yml
+name: bench
+on:
+  pull_request:
+  push:
+    branches: [master]
+  schedule:
+    - cron: "0 18 * * *"          # 03:00 JST
+  workflow_dispatch:
+    inputs:
+      ref: { description: "commit / branch to measure", required: false }
+
+permissions:
+  contents: read
+  pull-requests: write            # L2 のコメント
+
+jobs:
+  instructions:                   # L1
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get install -y valgrind
+      - run: cargo install iai-callgrind-runner --locked   # 版はライブラリと合わせる
+      - run: cargo bench --bench instructions -- --save-summary=json
+      - run: python3 scripts/bench/compare.py --iai-to-gab target/iai > gab.json
+      - uses: benchmark-action/github-action-benchmark@v1
+        with:
+          tool: customSmallerIsBetter
+          output-file-path: gab.json
+          benchmark-data-dir-path: instructions
+          gh-repository: github.com/mox692/spoolith-bench   # 結果用リポジトリ（§5.2）
+          gh-pages-branch: main
+          auto-push: ${{ github.event_name == 'push' }}   # master だけ記録する
+          alert-threshold: "103%"
+          fail-on-alert: true
+          comment-on-alert: true
+          github-token: ${{ secrets.BENCH_RESULTS_TOKEN }} # 結果用リポジトリにだけ書ける fine-grained token
+
+  ab:                             # L2
+    if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'bench')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@stable
+      - run: scripts/bench/ab.sh "origin/${{ github.base_ref }}" HEAD --dir /dev/shm --quick --rounds 5
+      - run: python3 scripts/bench/compare.py --ab target/bench/ab > comment.md
+      - run: gh pr comment ${{ github.event.number }} --body-file comment.md --edit-last || gh pr comment ${{ github.event.number }} --body-file comment.md
+        env: { GH_TOKEN: "${{ github.token }}" }
+
+  full:                           # L3
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, linux, bench]
+    timeout-minutes: 90
+    concurrency: { group: bench-full, cancel-in-progress: false }
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ inputs.ref || 'master' }}" }
+      - run: scripts/bench/run.sh --dir /mnt/bench --out result.json   # 環境チェックに失敗したら止まる
+      - uses: actions/upload-artifact@v4
+        with: { name: bench-result, path: result.json }
+      # 方式 B と同じ publish.sh を使う。マシン ID は runner 上の /etc/spoolith-bench/machine.env から読む
+      - if: ${{ !inputs.ref }}                 # 任意 ref の手動実行は記録しない
+        run: scripts/bench/publish.sh result.json
+```
+
+- `schedule` の L3 は、master の HEAD が前回計測と同じなら最初の step で終える。
+- `workflow_dispatch` の `ref` 指定は、二分探索用に結果を artifact にだけ残し、グラフには載せない。
+
+---
+
+## 6. 固定マシンの条件
+
+L3 の数値を信頼できるものにするための条件。`scripts/bench/run.sh` が実行前に確認し、満たさなければ警告を JSON の `env` に残す（重大なものは中止）。
+
+- **OS / FS**: Linux、ext4 または xfs（`noatime`）。ベンチ専用のパーティション（`/mnt/bench`）。tmpfs ではないこと。
+- **device**: NVMe。`write_cache` の設定と型番を記録する（§12.6）。
+- **CPU**:
+  - cpufreq governor を `performance` にし、turbo boost を切る（`/sys/devices/system/cpu/intel_pstate/no_turbo` または `cpufreq/boost`）。
+  - SMT を切るか、ベンチのスレッドを別の物理 core に置く。
+  - `ring` / `ring-flush` / `producer` を別々の core に pin する（`taskset`、あるいはハーネスの `--pin 2,3,4`）。可能なら `isolcpus` / `nohz_full` で OS から隔離する。
+- **ノイズ源の停止**: ベンチ中は他の job を動かさない（runner の concurrency を 1 に）。cron、updatedb、ファイル索引などを止める。
+- **page cache**: ケースの前に `sync; echo 3 > /proc/sys/vm/drop_caches`（root が要るので、sudoers で該当コマンドだけ許可する）。
+- **温度**: 前のケースとの間に数秒空ける。
+- **toolchain**: `rust-toolchain.toml` か run.sh で版を固定する。rustc の更新はそれ自体を 1 回の変化点として記録する（JSON の `env.rustc` で分かる）。
+
+マシンや OS を更新したら、系列を新しい machine 名で始める。
+
+---
+
+## 7. 回帰の判定
+
+- **L1（命令数）**: base 比 +3 % で fail。命令数はほぼ決定的なので、閾値を超えたら原因を説明できるはず。意図した変化なら PR 説明に書いて、閾値を一時的に外す（label `bench-accept`）。
+- **L2（A/B）**: 判定しない。base / head の median の比と、round ごとの値をコメントする。比が 0.95〜1.05 の間なら「差なし」と表示する。
+- **L3（固定マシン）**: publish の前に `compare.py` が、**同じマシンの**直近 10 回の median ± 3·MAD から外れた指標と、前回比 ±10 % を超えた指標を `runs.json` の `alerts` に書く。可視化ページで強調表示し、fail にはしない。比較は常に同じマシン ID の中だけで行う（マシン間の比較は §5.3 の基準比で目で見る）。
+
+---
+
+## 8. 導入順
+
+1 項目 = 1 commit（または 1 PR）を目安にする。
+
+括弧内は §1.1 / §2 の優先度。1〜3 で P0（CPU 使用率とメモリ使用量）が揃う。
+
+1. （P0）**ハーネスの共通化**: `benches/common` を作り、throughput に `--repeat` / `--format json` / ケースごとの子プロセス実行 / env の収集を入れる。表の出力は残す。
+2. （P0）**CPU とメモリの計測**: `cpu.rs`（getrusage、procfs）、`mem.rs`（RSS サンプラ、counting allocator）。T に `cpu_ns_per_append` と `allocs_per_append`、RSS を足す。
+3. （P0）**fixed-rate シナリオ（R）と HDR histogram**: `benches/scenarios.rs`。ring thread の CPU 使用率とバッチレイテンシ。
+4. （P1）**`metrics` feature と `RingStats`**: crate に flush 統計を入れ、F を出す。write amplification（`/proc/self/io`）も。CI に `--features metrics` のビルドを足す。
+5. （P1 / P2）**memory（M）/ open（O）シナリオ**。
+6. （P1）**L1**: `benches/instructions.rs` と `bench.yml` の `instructions` job。結果用リポジトリ（§5.2）を作る。
+7. （P1）**L2**: `scripts/bench/ab.sh` と `ab` job。
+8. （P1）**L3**: 固定マシンの準備（§6）、マシン ID の登録、`run.sh` / `nightly.sh` / `publish.sh`、systemd timer（方式 B）。
+9. （P1）**可視化ページ**: 結果用リポジトリの `index.html` / `app.js`（§5.3）。マシンごとの線、基準比、変化点の表示。
+10. （P2）**reader（D）**: Step 4b 以降に足す。append → durable の遅延も Durable reader で取り直す。
+11. （P2）**soak（S）**: 週次の schedule を足す。
+
+1〜5 は CI と関係なく、手元で `cargo bench` するだけでも役に立つ。6 以降は 1〜5 の出力形式が固まってから進める。
+
+---
+
+## 9. 未確定事項
+
+- 固定マシンを用意できるか。できない場合、L3 を CodSpeed や Bencher のベアメタル runner で代替するか（自前ハーネスの JSON をそのまま渡せるか、無料枠の条件を含めて要確認）。
+- 結果用リポジトリの名前と公開範囲（本設計では `spoolith-bench` を public の Pages で公開する前提）。
+- 方式 A（self-hosted runner）に移るか、移るならいつか。
+- L1 の閾値（3 %）と L3 の閾値（110 %、3·MAD）は、実際の揺れを数週間見てから決め直す。
+- Linux 以外（macOS）のベンチ対応をいつ入れるか（入れるなら L3 とは別系列で、SyncMode::None のみ）。
+- io_uring / O_DIRECT（設計 §12）の導入後は、kernel の版を固定した L3 マシンが必須になる。
