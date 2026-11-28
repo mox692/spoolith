@@ -197,7 +197,11 @@ fn producer_ring_and_io_threads() {
 fn wraps_the_disk() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&dir.path().join("ring"));
-    let (n, min_records) = if cfg!(miri) { (1_500, 40) } else { (300_000, 10_000) };
+    let (n, min_records) = if cfg!(miri) {
+        (1_500, 40)
+    } else {
+        (300_000, 10_000)
+    };
     // ~12 MiB through a 4 MiB disk (~4 laps of the 32 KiB disk under Miri)
     let run = run_in_ring_thread(cfg.clone(), 0, n);
 
