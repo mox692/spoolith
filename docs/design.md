@@ -567,6 +567,7 @@ fdatasync が 1 回なので、1 と 2 のどちらが先に永続化される�
    - `CLEAN_SHUTDOWN` フラグがあっても検証は省略しない。読むのは高々 R·S なので、省略しても得るものが小さい。フラグを data と同じ flush で立てると、sync が 1 回なのでフラグ付きのヘッダだけが残りうる。省略するなら、フラグはヘッダだけの flush で立てる必要がある（§13）。
    - 検証には ring メモリではなく一時バッファを使う。M を前回の R 以下に縮めて再起動しても検証できる。
    - `head − prev_head` が、ヘッダに記録された R の `R·S` を超えていれば、ヘッダが壊れているとみなす。
+   - 一致し、`CLEAN_SHUTDOWN` が無ければ、`[prev_head, head)` とヘッダを同じ内容のまま書き直して sync する（失敗したら open がエラーになる）。前回の process で sync が失敗していると、この範囲は page cache にだけ残っていて、Linux はそれを clean として扱うので、ディスクには二度と書かれない。読めるからといって durable とは限らないので、書き直して永続化してから信用する。書き直しが要るのは最後の flush の範囲だけ: flush が失敗しても `durable` と `seq` は進まないので、それより前の範囲は sync が成功している（§13）。
 3. `tail = min(header.tail, head)` とする（`tail_floor` にもこの値を使う）。
 4. `head` を含むセグメントの `[seg_start(head), head)` をメモリスロットに読み込み、`mem_valid_low = max(tail, seg_start(head))` とする。
    - writer はこのセグメントの続きに追記するので、ここは必ず読む。O_DIRECT でブロックを書き直すときにも、メモリに中身が必要になる（§12.3）。
@@ -575,7 +576,7 @@ fdatasync が 1 回なので、1 と 2 のどちらが先に永続化される�
 5. `write = durable = head`、`next_seq = 採用したヘッダの seq + 1` とする。
 6. reader の committed を `[tail, head]` に clamp して復元する。
 
-復旧時間はおよそ `(max_flush_bytes + (W + 1)·S) / 読み込み帯域` で、ディスク容量 D·S に依存しない。
+復旧時間はおよそ `(max_flush_bytes + (W + 1)·S) / 読み込み帯域 + 最後の flush の書き直し（max_flush_bytes の write と sync 1 回）` で、ディスク容量 D·S に依存しない。
 
 フォールバック後に書いた header n+1 が永続化される前にもう一度クラッシュしても、header n が再び採用され、`range_crc` が不一致になって `prev_head` に戻る。結果は一貫する。
 
@@ -1021,7 +1022,9 @@ crate 側の計測:
 
 - **flush の I/O エラー**: 完了通知が `Err` なら `durable` を進めない。データはメモリに残っていて上書きされないので（I2）、`flush_interval` 後にリトライする（その間は barrier や Stall でも急がない）。連続して `max_flush_retries` 回を超えて失敗したら `Failed` 状態にする。
   - `Failed` では append が `AppendError::Failed` を返し、`flush` / `shutdown` / `RingDriver::run` は原因のエラーを返す。hot read はそのまま使える。
-  - Linux は fsync に失敗した後、dirty page を clean として扱うことがある。そのため、同じ fd で fsync を再試行して成功しても信用しない。ファイルを開き直して `[durable, write)` を書き直し、それから sync する（実装済み: 失敗後の次の job の前に `Storage::reopen`。開き直しを通るテストは未）。O_DIRECT なら page cache を介さないので、書き直しの元はもともと ring メモリになる。
+  - Linux は fsync に失敗した後、dirty page を clean として扱うことがある。そのため、同じ fd で fsync を再試行して成功しても信用しない。ファイルを開き直して `[durable, write)` を書き直し、それから sync する（失敗後の次の job の前に `Storage::reopen`）。
+  - 書き直す前に process が終わった場合（`Failed` になって再起動した場合など）は、復旧の手順 2 で最後の flush を書き直す（§8.3）。
+  - テストでは、`SimStorage` の sync の失敗を Linux に合わせて扱う。未 sync の書き込みを捨て、開き直すまでは sync が成功を返しても何も永続化しない（`crash_sim` の `FailNextSync`）。O_DIRECT なら page cache を介さないので、書き直しの元はもともと ring メモリになる。
 - **cold read の I/O エラー**: その reader に `Err(ReadError::Io)` を返す（何回かリトライした後）。writer と他の reader には影響しない。reader 側で、リトライするか、seek して飛ばすかを決める。
 - **ディスクフル**: ファイルを事前に確保しているので、運用中は発生しない。
 - **シャットダウン**: `Ring::shutdown()` が呼ばれるか、すべての `Ring` handle が drop されたら、次の順に進める（入力 channel は user のものなので、channel の close を見て `shutdown` を呼ぶのは user 側）。`shutdown()` の future は 4 が終わったら resolve する。
@@ -1164,13 +1167,14 @@ src/
 
 #### Step 4 の内訳
 
-- [ ] reader の状態と登録 / 解除（ヘッダの `ReaderSlot` は読み込んで書き戻すだけ。更新はしない）
-- [ ] 待機中の reader の wake（ingest が crate の外にあるので、`append` か driver で行う。§6.2）
-- [ ] 位置の atomic mirror（他 thread からの観測用、§7.4 の 3）
-- [ ] Lossy reader（`Lagged`）
-- [ ] Blocking reader（メモリ window の位置で writer を止める）
-- [ ] remote reader（pump パターン）
-- [ ] commit の永続化（header-only flush。§7.1）
+1 項目 = 1 commit。各 commit でテストまで通す。
+
+- [ ] 4a. local reader の登録と同期の読み出し: `Reader` の登録 / 解除（drop）、`read_with` / `read_batch_with` / `position` / `seek`、Lossy、`Visibility::{Written, Durable}`。cold read が無いので、`pos < mem_low` になったら暫定で `Lagged` を返して `mem_low` へ進める（§9.2、§9.5）
+- [ ] 4b. 待機と wake: reader が async に次のレコードを待つ。`Written` は append で、`Durable` は flush の完了で起こす。待っている reader がいるときだけ、1 回の poll にまとめて起こす（§6.2）
+- [ ] 4c. Blocking reader: 暫定で、reader の pos がメモリ window から外れるセグメント移動を `Stall::Reader` で止める。reader が進んだら writer を起こす（§6.3、§6.4）
+- [ ] 4d. commit の永続化: `CommitHandle`（Send、`fetch_max`）、ヘッダの reader 名とスロット（最大 `max_readers`）、commit だけが変わったときの header-only flush、復旧後の `StartAt::Committed`（§7.1、§9.8）
+- [ ] 4e. 位置の atomic mirror: write / durable / tail / mem_low / reader の pos を `AtomicU64` で公開し、他 thread から観測できるようにする（§7.4 の 3、§9.1）
+- [ ] 4f. remote reader: `RingHandle`（Send）、control channel、`subscribe` と pump task、`Event::{Data, Lagged}`。配送は `Delivery::Copy` だけ（`Delivery::Shared` は SharedSlice が要るので Step 6）（§9.7）
 
 #### 区切りの意味
 
