@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::io;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use crate::config::{ChecksumMode, Config};
 use crate::frame::{CorruptFrame, Frame, decode, frame_len, record_crc};
@@ -13,6 +14,7 @@ use crate::header::{
 };
 use crate::io::{FlushJob, Storage};
 use crate::memory::RingMemory;
+use crate::monitor::Mirror;
 use crate::pos::Geometry;
 use crate::recovery::{self, Recovered};
 
@@ -116,6 +118,8 @@ pub(crate) struct RingCore {
     blocking_readers: RefCell<Vec<Weak<Cell<u64>>>>,
     /// Set while the writer is stalled on a blocking reader: the position the readers must reach.
     reader_stall_at: Cell<Option<u64>>,
+    /// The positions above, for other threads.
+    mirror: Arc<Mirror>,
 }
 
 impl RingCore {
@@ -188,7 +192,9 @@ impl RingCore {
             clean_written: Cell::new(false),
             blocking_readers: RefCell::new(Vec::new()),
             reader_stall_at: Cell::new(None),
+            mirror: Arc::default(),
         };
+        core.publish_positions();
         core.recompute_limit();
         core
     }
@@ -210,6 +216,7 @@ impl RingCore {
         // referenced by neither the I/O backend (which reads only [durable, inflight_end)) nor any reader.
         unsafe { self.mem.write_frame(self.geo.mem_off(pos), crc, payload) };
         self.write.set(pos + need);
+        self.mirror.write.store(pos + need, Ordering::Relaxed);
         Ok(pos)
     }
 
@@ -248,9 +255,12 @@ impl RingCore {
             unsafe { self.mem.write_end_marker(self.geo.mem_off(w)) };
         }
         self.write.set(seg_end);
+        self.mirror.write.store(seg_end, Ordering::Relaxed);
         self.seg_end.set(seg_end + self.geo.seg_size());
         self.tail.set(self.geo.tail(self.tail_floor, seg_end));
         self.mem_low.set(mem_low);
+        self.mirror.tail.store(self.tail.get(), Ordering::Relaxed);
+        self.mirror.mem_low.store(mem_low, Ordering::Relaxed);
         self.recompute_limit();
         if seg_end + need > budget {
             // We moved but the record still does not fit (happens with R = 1). Stalling without
@@ -289,6 +299,18 @@ impl RingCore {
     /// A blocking reader reached `reader_stall_at` (or went away); the writer may retry.
     pub fn clear_reader_stall(&self) {
         self.reader_stall_at.set(None);
+    }
+
+    fn publish_positions(&self) {
+        let m = &self.mirror;
+        m.write.store(self.write.get(), Ordering::Relaxed);
+        m.durable.store(self.durable.get(), Ordering::Relaxed);
+        m.tail.store(self.tail.get(), Ordering::Relaxed);
+        m.mem_low.store(self.mem_low.get(), Ordering::Relaxed);
+    }
+
+    pub fn mirror(&self) -> &Arc<Mirror> {
+        &self.mirror
     }
 
     fn recompute_limit(&self) {
@@ -383,6 +405,7 @@ impl RingCore {
                     "flush completed with an unexpected head"
                 );
                 self.durable.set(head);
+                self.mirror.durable.store(head, Ordering::Relaxed);
                 self.disk_tail.set(inflight.tail);
                 self.next_seq.set(self.next_seq.get() + 1);
                 self.header_only_first.set(false);

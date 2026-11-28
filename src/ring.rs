@@ -28,6 +28,7 @@ use crate::core::{self, HotRead, RecoveryInfo, RingCore};
 use crate::frame::{FRAME_HDR, frame_len};
 use crate::io::thread::{FileStorage, ThreadBackend};
 use crate::io::{IoBackend, Storage};
+use crate::monitor::RingMonitor;
 
 /// A handle to the ring. Cloning is cheap and all clones share one ring. !Send.
 ///
@@ -177,7 +178,7 @@ impl Ring {
         let core = RingCore::open(&mut storage, cfg)?;
         let backend = ThreadBackend::spawn(storage, core.memory().clone())?;
         let durable = core.durable();
-        let commits = commit_slots(&core.reader_slots());
+        let commits = commit_slots(&core);
         let inner = Rc::new(Inner {
             core,
             backend: RefCell::new(Some(backend)),
@@ -323,6 +324,13 @@ impl Ring {
         }
         let _guard = ReadGuard::new(&self.inner);
         Ok(self.inner.read_record(pos, write, f)?.1)
+    }
+
+    /// A handle that observes the positions of this ring from other threads.
+    pub fn monitor(&self) -> RingMonitor {
+        RingMonitor {
+            mirror: self.inner.core.mirror().clone(),
+        }
     }
 
     /// The next record is written here.

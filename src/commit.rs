@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::Notify;
 
 use crate::config::invalid;
+use crate::core::RingCore;
 use crate::header::{READER_NAME_LEN, ReaderSlot};
+use crate::monitor::{Mirror, ReaderMirror};
 use crate::ring::Inner;
 
 /// Wakes the driver when a commit changes, so that a header-only flush persists it. Any thread
@@ -24,8 +26,17 @@ pub(crate) struct CommitWake {
 
 pub(crate) struct CommitSlot {
     committed: Arc<AtomicU64>,
+    /// The position of the reader, mirrored for `RingMonitor`.
+    pos: Arc<AtomicU64>,
     /// A live `Reader` uses this name.
     active: Cell<bool>,
+}
+
+/// A commit slot claimed by a live reader.
+pub(crate) struct Claim {
+    pub index: usize,
+    pub handle: CommitHandle,
+    pub pos: Arc<AtomicU64>,
 }
 
 /// Commits the position of a named reader. Send + Clone, so a consumer on another thread can
@@ -72,13 +83,32 @@ pub(crate) fn encode_name(name: &str) -> io::Result<[u8; READER_NAME_LEN]> {
     Ok(out)
 }
 
-pub(crate) fn commit_slots(slots: &[ReaderSlot]) -> Vec<CommitSlot> {
-    slots
+fn decode_name(name: &[u8; READER_NAME_LEN]) -> String {
+    let len = name.iter().position(|&b| b == 0).unwrap_or(READER_NAME_LEN);
+    String::from_utf8_lossy(&name[..len]).into_owned()
+}
+
+/// A slot whose reader has not been created yet in this run: its position is the commit.
+fn new_slot(mirror: &Mirror, slot: &ReaderSlot) -> CommitSlot {
+    let committed = Arc::new(AtomicU64::new(slot.committed));
+    let pos = Arc::new(AtomicU64::new(slot.committed));
+    mirror.readers.lock().unwrap().push(ReaderMirror {
+        name: decode_name(&slot.name),
+        pos: pos.clone(),
+        committed: committed.clone(),
+    });
+    CommitSlot {
+        committed,
+        pos,
+        active: Cell::new(false),
+    }
+}
+
+/// The slots restored from the header.
+pub(crate) fn commit_slots(core: &RingCore) -> Vec<CommitSlot> {
+    core.reader_slots()
         .iter()
-        .map(|s| CommitSlot {
-            committed: Arc::new(AtomicU64::new(s.committed)),
-            active: Cell::new(false),
-        })
+        .map(|s| new_slot(core.mirror(), s))
         .collect()
 }
 
@@ -98,21 +128,21 @@ impl Inner {
         &self,
         name: &[u8; READER_NAME_LEN],
         pos: u64,
-    ) -> io::Result<(usize, CommitHandle)> {
+    ) -> io::Result<Claim> {
         let index = match self.slot_index(name) {
             Some(i) => i,
             None => {
+                let slot = ReaderSlot {
+                    name: *name,
+                    committed: pos,
+                };
                 let i = self
                     .core
-                    .add_reader_slot(ReaderSlot {
-                        name: *name,
-                        committed: pos,
-                    })
+                    .add_reader_slot(slot)
                     .ok_or_else(|| invalid("too many named readers"))?;
-                self.commits.borrow_mut().push(CommitSlot {
-                    committed: Arc::new(AtomicU64::new(pos)),
-                    active: Cell::new(false),
-                });
+                self.commits
+                    .borrow_mut()
+                    .push(new_slot(self.core.mirror(), &slot));
                 i
             }
         };
@@ -121,13 +151,15 @@ impl Inner {
         if slot.active.replace(true) {
             return Err(invalid("a reader with this name already exists"));
         }
-        Ok((
+        slot.pos.store(pos, Ordering::Relaxed);
+        Ok(Claim {
             index,
-            CommitHandle {
+            handle: CommitHandle {
                 committed: slot.committed.clone(),
                 wake: self.commit_wake.clone(),
             },
-        ))
+            pos: slot.pos.clone(),
+        })
     }
 
     pub(crate) fn release_commit_slot(&self, index: usize) {
