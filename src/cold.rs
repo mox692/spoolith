@@ -1,0 +1,243 @@
+//! Reading from disk for a reader behind the memory window.
+//!
+//! A reader at `tail <= pos < mem_low` reads whole segments from disk ("chunks") into buffers
+//! of its own, and reads ahead a few of them. Only segments before `mem_low` are read: they are
+//! complete and durable, and stay so until the writer overwrites their place on disk.
+//!
+//! The writer overwrites the disk place of segment `c` only after `tail` has passed `c`, and
+//! both happen on the ring thread. So a chunk whose segment is still at or after `tail` when the
+//! reader takes it was read before any overwrite was issued, and is intact. Once taken, its
+//! buffer does not change, so the reader may finish it even after `tail` passes it.
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context, Poll};
+
+use crate::frame::{FRAME_HDR, frame_len};
+use crate::io::ReadDone;
+use crate::ring::{Inner, ReadError};
+
+/// The next step of a reader in the cold range.
+pub(crate) enum ColdRead {
+    /// A record of `len` bytes (`ColdCursor::payload`).
+    Record { len: usize, next: u64 },
+    /// The rest of the segment is empty; continue at `next`.
+    SegmentEnd { next: u64 },
+    /// The chunk is not read yet (`poll_ready` waits for it).
+    Pending,
+    /// The writer may have overwritten the chunk: the reader lagged.
+    Overwritten,
+}
+
+pub(crate) struct ColdCursor {
+    inner: Rc<Inner>,
+    /// Chunks requested from disk, in segment order. The first one is the segment of the
+    /// reader's position.
+    inflight: VecDeque<Inflight>,
+    /// The segment to request next.
+    next_issue: u64,
+    /// The chunk being read.
+    current: Option<Chunk>,
+    /// Registered in `cold_waiters` while waiting for room under `cold_max_inflight`.
+    waiting: Option<usize>,
+}
+
+struct Inflight {
+    seg: u64,
+    state: State,
+    _slot: InflightSlot,
+}
+
+enum State {
+    Pending(ReadDone),
+    Done(io::Result<Box<[u8]>>),
+}
+
+struct Chunk {
+    seg: u64,
+    buf: Box<[u8]>,
+}
+
+/// Counts toward `cold_max_inflight` from the request until the chunk is taken or dropped.
+struct InflightSlot(Rc<Inner>);
+
+impl InflightSlot {
+    fn new(inner: &Rc<Inner>) -> Self {
+        inner.cold_inflight.set(inner.cold_inflight.get() + 1);
+        InflightSlot(inner.clone())
+    }
+}
+
+impl Drop for InflightSlot {
+    fn drop(&mut self) {
+        let inner = &self.0;
+        inner.cold_inflight.set(inner.cold_inflight.get() - 1);
+        inner.cold_waiters.wake_all();
+    }
+}
+
+impl ColdCursor {
+    pub fn new(inner: &Rc<Inner>, pos: u64) -> Self {
+        ColdCursor {
+            inner: inner.clone(),
+            inflight: VecDeque::new(),
+            next_issue: inner.core.geometry().seg_start(pos),
+            current: None,
+            waiting: None,
+        }
+    }
+
+    /// The cursor holds the chunk of `pos`, which can be read whatever `tail` is now.
+    pub fn holds(&self, pos: u64) -> bool {
+        let seg = self.inner.core.geometry().seg_start(pos);
+        self.current.as_ref().is_some_and(|c| c.seg == seg)
+    }
+
+    /// Reads the frame at `pos` (`pos < mem_low`, a record boundary at or after the position the
+    /// cursor was created at).
+    pub fn next(&mut self, pos: u64) -> Result<ColdRead, ReadError> {
+        let inner = self.inner.clone();
+        let core = &inner.core;
+        let geo = core.geometry();
+        let seg = geo.seg_start(pos);
+        if !self.holds(pos) {
+            self.recycle_current();
+            self.issue();
+            let Some(front) = self.inflight.front_mut() else {
+                return Ok(ColdRead::Pending);
+            };
+            debug_assert_eq!(front.seg, seg, "chunks are taken in order");
+            if let State::Pending(rx) = &mut front.state {
+                match rx.try_recv() {
+                    Ok(res) => front.state = State::Done(res),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                        return Ok(ColdRead::Pending);
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                        front.state = State::Done(Err(io::Error::other("the read thread exited")));
+                    }
+                }
+            }
+            if seg < core.tail() {
+                return Ok(ColdRead::Overwritten);
+            }
+            let front = self.inflight.pop_front().expect("checked above");
+            match front.state {
+                State::Done(Ok(buf)) => self.current = Some(Chunk { seg, buf }),
+                State::Done(Err(e)) => return Err(ReadError::Io { kind: e.kind() }),
+                State::Pending(_) => unreachable!("received above"),
+            }
+            self.issue();
+        }
+        let chunk = self.current.as_ref().expect("held");
+        let seg_end = seg + geo.seg_size();
+        let buf = &chunk.buf[(pos - seg) as usize..];
+        match core.decode_at(pos, buf) {
+            Ok(Some(data)) => Ok(ColdRead::Record {
+                len: data.len(),
+                next: pos + frame_len(data.len()),
+            }),
+            Ok(None) => Ok(ColdRead::SegmentEnd { next: seg_end }),
+            Err(_) => Err(ReadError::Corrupt { pos }),
+        }
+    }
+
+    /// The payload of the record at `pos` in the current chunk.
+    pub fn payload(&self, pos: u64, len: usize) -> &[u8] {
+        let chunk = self.current.as_ref().expect("a chunk is held");
+        let off = (pos - chunk.seg + FRAME_HDR) as usize;
+        &chunk.buf[off..off + len]
+    }
+
+    /// Ready once `next(pos)` would not return `Pending`.
+    pub fn poll_ready(&mut self, pos: u64, cx: &mut Context<'_>) -> Poll<()> {
+        if self.holds(pos) {
+            return Poll::Ready(());
+        }
+        self.issue();
+        let Some(front) = self.inflight.front_mut() else {
+            // every reader together has `cold_max_inflight` chunks in flight
+            if self.waiting.is_none() {
+                self.inner
+                    .cold_starved
+                    .set(self.inner.cold_starved.get() + 1);
+            }
+            self.inner
+                .cold_waiters
+                .register(&mut self.waiting, cx.waker());
+            return Poll::Pending;
+        };
+        if let State::Pending(rx) = &mut front.state {
+            match Pin::new(rx).poll(cx) {
+                Poll::Ready(res) => {
+                    front.state = State::Done(
+                        res.unwrap_or_else(|_| Err(io::Error::other("the read thread exited"))),
+                    )
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.stop_waiting();
+        Poll::Ready(())
+    }
+
+    /// Requests chunks ahead of the reader, up to `cold_readahead` for this reader and
+    /// `cold_max_inflight` overall, and only segments before `mem_low`.
+    ///
+    /// While another reader waits for room, only a reader with nothing in flight may request:
+    /// otherwise a reader taking a chunk would refill the freed room at once, and starve it.
+    fn issue(&mut self) {
+        let inner = &self.inner;
+        let geo = inner.core.geometry();
+        while self.inflight.len() < inner.cold_readahead as usize
+            && inner.cold_inflight.get() < inner.cold_max_inflight
+            && self.next_issue < inner.core.mem_low()
+            && (self.inflight.is_empty() || inner.cold_starved.get() == 0)
+        {
+            let seg = self.next_issue;
+            let buf = inner
+                .cold_bufs
+                .borrow_mut()
+                .pop()
+                .unwrap_or_else(|| vec![0; geo.seg_size() as usize].into_boxed_slice());
+            let rx = inner.cold_reads.submit_read(geo.disk_off(seg), buf);
+            self.inflight.push_back(Inflight {
+                seg,
+                state: State::Pending(rx),
+                _slot: InflightSlot::new(inner),
+            });
+            self.next_issue += geo.seg_size();
+        }
+        if !self.inflight.is_empty() {
+            self.stop_waiting();
+        }
+    }
+
+    fn recycle_current(&mut self) {
+        if let Some(chunk) = self.current.take() {
+            let mut bufs = self.inner.cold_bufs.borrow_mut();
+            if bufs.len() < self.inner.cold_max_inflight as usize {
+                bufs.push(chunk.buf);
+            }
+        }
+    }
+
+    fn stop_waiting(&mut self) {
+        if let Some(key) = self.waiting.take() {
+            self.inner.cold_waiters.remove(key);
+            self.inner
+                .cold_starved
+                .set(self.inner.cold_starved.get() - 1);
+        }
+    }
+}
+
+impl Drop for ColdCursor {
+    fn drop(&mut self) {
+        self.recycle_current();
+        self.stop_waiting();
+    }
+}

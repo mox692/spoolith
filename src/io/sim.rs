@@ -8,10 +8,12 @@
 //! on the same handle then reports success without persisting anything until `reopen`. This is
 //! stricter than Linux, so that a retry that skips the reopen or the rewrite loses data here.
 
+use std::cell::RefCell;
 use std::io;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use super::Storage;
+use super::{ColdReads, ReadDone, ReadJob, Storage};
 use crate::header::{HEADER_SIZE, Header, slot_offset};
 use crate::pos::Geometry;
 
@@ -191,6 +193,10 @@ impl Storage for SimStorage {
         self.poisoned = false;
         Ok(())
     }
+
+    fn read_handle(&self) -> io::Result<Self> {
+        Ok(self.disk.storage())
+    }
 }
 
 /// SplitMix64.
@@ -211,5 +217,62 @@ impl SimRng {
 
     pub fn below(&mut self, n: u64) -> u64 {
         self.next_u64() % n
+    }
+}
+
+/// Reads from disk that run only when the test says so, in any order. A held read has not
+/// touched the disk yet: running it late reads whatever is there by then.
+#[derive(Clone)]
+pub(crate) struct HeldReads {
+    disk: SimDisk,
+    jobs: Rc<RefCell<Vec<ReadJob>>>,
+}
+
+impl HeldReads {
+    pub fn new(disk: &SimDisk) -> HeldReads {
+        HeldReads {
+            disk: disk.clone(),
+            jobs: Rc::default(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.jobs.borrow().len()
+    }
+
+    /// Runs the `i`-th held read (in submission order) now.
+    pub fn run(&self, i: usize) {
+        let job = self.jobs.borrow_mut().remove(i);
+        let mut buf = job.buf;
+        let res = self
+            .disk
+            .storage()
+            .read_at(&mut buf, job.disk_off)
+            .map(|()| buf);
+        let _ = job.done.send(res);
+    }
+
+    pub fn run_all(&self) {
+        while self.len() > 0 {
+            self.run(0);
+        }
+    }
+
+    /// Fails the `i`-th held read with an I/O error.
+    pub fn fail(&self, i: usize) {
+        let job = self.jobs.borrow_mut().remove(i);
+        let _ = job.done.send(Err(io::Error::other("injected read error")));
+    }
+}
+
+impl ColdReads for HeldReads {
+    fn submit_read(&self, disk_off: u64, buf: Box<[u8]>) -> ReadDone {
+        let (done, rx) = tokio::sync::oneshot::channel();
+        self.jobs.borrow_mut().push(ReadJob {
+            disk_off,
+            buf,
+            done,
+        });
+        rx
     }
 }

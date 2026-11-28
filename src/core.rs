@@ -439,16 +439,25 @@ impl RingCore {
         // SAFETY: [pos, min(seg_end, write)) is already written, and a slot is reused only
         // when the writer moves segments (which does not happen inside f).
         let buf = unsafe { self.mem.slice(self.geo.mem_off(pos), len) };
+        Ok(match self.decode_at(pos, buf)? {
+            None => HotRead::SegmentEnd { next: seg_end },
+            Some(payload) => HotRead::Record {
+                next: pos + frame_len(payload.len()),
+                out: f(payload),
+            },
+        })
+    }
+
+    /// Decodes the frame at `pos`; `buf` holds the bytes from `pos` to the end of its segment.
+    /// Returns the payload, or None for a segment-end marker.
+    pub fn decode_at<'b>(&self, pos: u64, buf: &'b [u8]) -> Result<Option<&'b [u8]>, CorruptFrame> {
         match decode(buf)? {
-            Frame::End => Ok(HotRead::SegmentEnd { next: seg_end }),
+            Frame::End => Ok(None),
             Frame::Record { payload, crc } => {
                 if self.checksum && crc != record_crc(pos, payload) {
                     return Err(CorruptFrame);
                 }
-                Ok(HotRead::Record {
-                    next: pos + frame_len(payload.len()),
-                    out: f(payload),
-                })
+                Ok(Some(payload))
             }
         }
     }

@@ -154,6 +154,7 @@ fn lagged_reader_position_is_published() {
             ring.append(&payload(i, MAX_PAYLOAD)).await.unwrap();
         }
         assert!(reader.read_with(|_| ()).is_err());
-        assert_eq!(monitor.readers()[0].pos, ring.mem_low());
+        assert!(ring.tail() > 0);
+        assert_eq!(monitor.readers()[0].pos, ring.tail());
     });
 }

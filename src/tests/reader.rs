@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::task::{spawn_local, yield_now};
 
 use super::ring::{config, new_disk, open, runtime};
-use super::{MAX_PAYLOAD, Records, S, payload};
+use super::{MAX_PAYLOAD, Records, S, payload, read_to};
 use crate::reader::{Reader, ReaderOptions, StartAt, Visibility};
 use crate::ring::{ReadError, Ring};
 
@@ -89,9 +89,9 @@ fn durable_reader_waits_for_flush() {
     });
 }
 
-/// Without cold read, a reader behind the memory window skips to mem_low
+/// A reader behind tail skips to it, and reads from there (from disk, then from memory)
 #[test]
-fn lagged_reader_skips_to_mem_low() {
+fn lagged_reader_skips_to_tail() {
     let cfg = config(2, 5, 1);
     let disk = new_disk(&cfg);
     runtime().block_on(async {
@@ -103,17 +103,17 @@ fn lagged_reader_skips_to_mem_low() {
             let p = payload(i, MAX_PAYLOAD);
             oracle.push((ring.append(&p).await.unwrap(), p));
         }
-        let mem_low = ring.mem_low();
-        assert!(mem_low > 0);
+        let tail = ring.tail();
+        assert!(tail > 0 && tail < ring.mem_low());
         assert_eq!(
             reader.read_with(|_| ()),
             Err(ReadError::Lagged {
-                skipped_bytes: mem_low
+                skipped_bytes: tail
             })
         );
-        assert_eq!(reader.position(), mem_low);
-        oracle.retain(|r| r.0 >= mem_low);
-        assert_eq!(read_all(&mut reader), oracle);
+        assert_eq!(reader.position(), tail);
+        oracle.retain(|r| r.0 >= tail);
+        assert_eq!(read_to(&mut reader, ring.write_pos()).await, oracle);
         ring.shutdown().await.unwrap();
         driver.await.unwrap().unwrap();
     });
