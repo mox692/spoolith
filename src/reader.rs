@@ -1,13 +1,13 @@
-//! Local readers on the ring thread (section 9.1, 9.2, 9.5).
+//! Local readers on the ring thread.
 //!
-//! Cold read (section 9.4) is not implemented yet, so a reader that falls behind the memory
+//! Reading from disk is not implemented yet, so a reader that falls behind the memory
 //! window gets `Lagged` and skips to `mem_low`, even though the data is still on disk.
 
 use std::fmt;
 use std::rc::Rc;
 
 use crate::frame::FRAME_HDR;
-use crate::ring::{Inner, ReadError, ReadGuard, Record, Ring};
+use crate::ring::{Inner, ReadError, ReadGuard, Record, Ring, Wait};
 
 /// How far a reader can read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,7 +38,7 @@ pub struct ReaderOptions {
 /// A cursor over the records of a ring, used on the ring thread. !Send.
 ///
 /// It never holds back the writer: when the writer reuses the memory the reader has not read yet,
-/// the next read returns `Lagged` and the reader resumes at `mem_low` (`Lossy`, section 9.2). A
+/// the next read returns `Lagged` and the reader resumes at `mem_low` (lossy, like a tokio broadcast receiver). A
 /// reader does not keep the ring open, and still works after the ring is closed.
 pub struct Reader {
     inner: Rc<Inner>,
@@ -111,6 +111,33 @@ impl Reader {
             }
         }
         Ok(count)
+    }
+
+    /// Waits until there may be something to read: a record, or a `Lagged` error. It can resolve
+    /// with nothing to read (`read_with` then returns `Ok(None)`), for example when the writer
+    /// moved to the next segment. Returns `Err(Closed)` once every record has been read and no
+    /// more will come.
+    pub async fn ready(&mut self) -> Result<(), ReadError> {
+        let (pos, visibility) = (self.pos, self.visibility);
+        let ready = move |inner: &Inner| {
+            let core = &inner.core;
+            let (end, more) = match visibility {
+                Visibility::Written => (core.write_pos(), inner.is_open()),
+                Visibility::Durable => (core.durable(), inner.may_flush()),
+            };
+            if pos < core.mem_low() || pos < end {
+                Some(Ok(()))
+            } else if !more {
+                Some(Err(ReadError::Closed))
+            } else {
+                None
+            }
+        };
+        let inner = self.inner.clone();
+        match visibility {
+            Visibility::Written => Wait::on_append(inner, ready).await,
+            Visibility::Durable => Wait::new(inner, ready).await,
+        }
     }
 
     /// The position of the next record to read.
