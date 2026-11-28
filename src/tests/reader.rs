@@ -43,7 +43,7 @@ fn reads_in_order_across_segments() {
     let cfg = config(8, 16, 7);
     let disk = new_disk(&cfg);
     let (ring, _driver) = open(&cfg, &disk);
-    let mut reader = ring.reader(oldest(Visibility::Written));
+    let mut reader = ring.reader(oldest(Visibility::Written)).unwrap();
     let mut oracle = Vec::new();
     append_all(&ring, &mut oracle, [10, 2000, 3000, 0, MAX_PAYLOAD]);
     assert_eq!(read_all(&mut reader), oracle);
@@ -61,7 +61,7 @@ fn latest_skips_existing_records() {
     let disk = new_disk(&cfg);
     let (ring, _driver) = open(&cfg, &disk);
     append_all(&ring, &mut Vec::new(), [100, 200]);
-    let mut reader = ring.reader(ReaderOptions::default());
+    let mut reader = ring.reader(ReaderOptions::default()).unwrap();
     assert_eq!(reader.position(), ring.write_pos());
     assert_eq!(read_all(&mut reader), []);
     let mut oracle = Vec::new();
@@ -76,8 +76,8 @@ fn durable_reader_waits_for_flush() {
     runtime().block_on(async {
         let (ring, driver) = open(&cfg, &disk);
         let driver = spawn_local(driver.run());
-        let mut durable = ring.reader(oldest(Visibility::Durable));
-        let mut written = ring.reader(oldest(Visibility::Written));
+        let mut durable = ring.reader(oldest(Visibility::Durable)).unwrap();
+        let mut written = ring.reader(oldest(Visibility::Written)).unwrap();
         let mut oracle = Vec::new();
         append_all(&ring, &mut oracle, [100, 200]);
         assert_eq!(read_all(&mut written), oracle);
@@ -97,7 +97,7 @@ fn lagged_reader_skips_to_mem_low() {
     runtime().block_on(async {
         let (ring, driver) = open(&cfg, &disk);
         let driver = spawn_local(driver.run());
-        let mut reader = ring.reader(oldest(Visibility::Written));
+        let mut reader = ring.reader(oldest(Visibility::Written)).unwrap();
         let mut oracle = Vec::new();
         for i in 0..8 {
             let p = payload(i, MAX_PAYLOAD);
@@ -124,7 +124,7 @@ fn read_batch_with_stops_at_max_bytes() {
     let cfg = config(4, 11, 3);
     let disk = new_disk(&cfg);
     let (ring, _driver) = open(&cfg, &disk);
-    let mut reader = ring.reader(oldest(Visibility::Written));
+    let mut reader = ring.reader(oldest(Visibility::Written)).unwrap();
     let mut oracle = Vec::new();
     // the 3rd record does not fit in the first segment, so the batch skips an end marker
     append_all(&ring, &mut oracle, [1500, 1500, 1500, 10]);
@@ -147,7 +147,7 @@ fn seek() {
     let cfg = config(4, 11, 2);
     let disk = new_disk(&cfg);
     let (ring, _driver) = open(&cfg, &disk);
-    let mut reader = ring.reader(oldest(Visibility::Written));
+    let mut reader = ring.reader(oldest(Visibility::Written)).unwrap();
     let mut oracle = Vec::new();
     append_all(&ring, &mut oracle, [100, 200, 300]);
     reader.seek(oracle[1].0).unwrap();
@@ -167,7 +167,7 @@ fn append_inside_read_with_panics() {
     let cfg = config(4, 11, 2);
     let disk = new_disk(&cfg);
     let (ring, _driver) = open(&cfg, &disk);
-    let mut reader = ring.reader(oldest(Visibility::Written));
+    let mut reader = ring.reader(oldest(Visibility::Written)).unwrap();
     ring.try_append(&[1; 10]).unwrap();
     let _ = reader.read_with(|_| ring.try_append(&[2; 10]));
 }
@@ -180,7 +180,7 @@ fn reader_outlives_the_ring() {
     let (mut reader, oracle) = runtime().block_on(async {
         let (ring, driver) = open(&cfg, &disk);
         let driver = spawn_local(driver.run());
-        let reader = ring.reader(oldest(Visibility::Durable));
+        let reader = ring.reader(oldest(Visibility::Durable)).unwrap();
         let mut oracle = Vec::new();
         append_all(&ring, &mut oracle, [100, 200]);
         ring.shutdown().await.unwrap();
@@ -213,7 +213,7 @@ fn ready_is_pending_until_append() {
     let cfg = config(4, 11, 2);
     let disk = new_disk(&cfg);
     let (ring, _driver) = open(&cfg, &disk);
-    let mut reader = ring.reader(ReaderOptions::default());
+    let mut reader = ring.reader(ReaderOptions::default()).unwrap();
     let mut cx = Context::from_waker(Waker::noop());
     {
         let mut ready = pin!(reader.ready());
@@ -237,7 +237,7 @@ fn waiting_readers_are_woken_by_appends() {
             .iter()
             .map(|out| {
                 spawn_local(collect_until_closed(
-                    ring.reader(ReaderOptions::default()),
+                    ring.reader(ReaderOptions::default()).unwrap(),
                     out.clone(),
                 ))
             })
@@ -274,11 +274,13 @@ fn durable_reader_is_woken_by_flush() {
         let (ring, driver) = open(&cfg, &disk);
         let driver = spawn_local(driver.run());
         let out = Rc::default();
-        let reader = ring.reader(ReaderOptions {
-            visibility: Visibility::Durable,
-            start: StartAt::Latest,
-            ..Default::default()
-        });
+        let reader = ring
+            .reader(ReaderOptions {
+                visibility: Visibility::Durable,
+                start: StartAt::Latest,
+                ..Default::default()
+            })
+            .unwrap();
         let task = spawn_local(collect_until_closed(reader, Rc::clone(&out)));
         let mut oracle = Vec::new();
         append_all(&ring, &mut oracle, [100, 200]);
@@ -309,11 +311,11 @@ fn shutdown_wakes_waiting_readers() {
         let (ring, driver) = open(&cfg, &disk);
         let driver = spawn_local(driver.run());
         let written = spawn_local(collect_until_closed(
-            ring.reader(ReaderOptions::default()),
+            ring.reader(ReaderOptions::default()).unwrap(),
             Rc::default(),
         ));
         let durable = spawn_local(collect_until_closed(
-            ring.reader(oldest(Visibility::Durable)),
+            ring.reader(oldest(Visibility::Durable)).unwrap(),
             Rc::default(),
         ));
         yield_now().await;
@@ -332,7 +334,7 @@ fn ready_resolves_when_lagged() {
     runtime().block_on(async {
         let (ring, driver) = open(&cfg, &disk);
         let driver = spawn_local(driver.run());
-        let mut reader = ring.reader(oldest(Visibility::Written));
+        let mut reader = ring.reader(oldest(Visibility::Written)).unwrap();
         for i in 0..8 {
             ring.append(&payload(i, MAX_PAYLOAD)).await.unwrap();
         }

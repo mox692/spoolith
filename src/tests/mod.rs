@@ -1,6 +1,7 @@
 //! Integration tests (section 17, Steps 1-2). They use crate-internal types, so they live here rather than in `tests/`.
 
 mod blocking_reader;
+mod commit;
 mod core_basic;
 mod crash_sim;
 mod file_backend;

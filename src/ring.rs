@@ -13,14 +13,16 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
+use crate::commit::{CommitSlot, CommitWake, commit_slots};
 use crate::config::Config;
 use crate::core::{self, HotRead, RecoveryInfo, RingCore};
 use crate::frame::{FRAME_HDR, frame_len};
@@ -153,6 +155,9 @@ pub(crate) struct Inner {
     waiters: WakerList,
     /// Woken by an append or a state change.
     append_waiters: WakerList,
+    /// Indexed like the reader slots of the header.
+    pub(crate) commits: RefCell<Vec<CommitSlot>>,
+    pub(crate) commit_wake: Arc<CommitWake>,
 }
 
 impl Ring {
@@ -172,6 +177,7 @@ impl Ring {
         let core = RingCore::open(&mut storage, cfg)?;
         let backend = ThreadBackend::spawn(storage, core.memory().clone())?;
         let durable = core.durable();
+        let commits = commit_slots(&core.reader_slots());
         let inner = Rc::new(Inner {
             core,
             backend: RefCell::new(Some(backend)),
@@ -188,6 +194,8 @@ impl Ring {
             flush_target: Cell::new(0),
             waiters: WakerList::default(),
             append_waiters: WakerList::default(),
+            commits: RefCell::new(commits),
+            commit_wake: Arc::default(),
         });
         Ok((
             Ring {
@@ -393,9 +401,14 @@ impl RingDriver {
         let mut deadline: Option<Instant> = None;
         // a failed flush is retried no earlier than this
         let mut retry_at: Option<Instant> = None;
+        // a changed commit must reach the disk by this time, even without data to flush
+        let mut commit_deadline: Option<Instant> = None;
+        let commit_wake = inner.commit_wake.clone();
         loop {
             // everything below is evaluated afresh, so earlier kicks are accounted for
             inner.kicked.set(false);
+            // armed before the commits are read, so a commit made after that wakes us
+            commit_wake.armed.store(true, Ordering::Release);
             let state = inner.state.get();
             match state {
                 State::Failed => return Err(inner.failure()),
@@ -406,6 +419,9 @@ impl RingDriver {
                 _ => {}
             }
             let now = Instant::now();
+            if inner.refresh_commits() && commit_deadline.is_none() {
+                commit_deadline = Some(after(now, inner.flush_interval));
+            }
             let pending = core.write_pos() - core.durable();
             if pending == 0 {
                 deadline = None;
@@ -415,7 +431,8 @@ impl RingDriver {
             let due = state == State::Closing
                 || inner.flush_target.get() > core.durable()
                 || pending > 0
-                    && (pending >= inner.flush_threshold || deadline.is_some_and(|d| d <= now));
+                    && (pending >= inner.flush_threshold || deadline.is_some_and(|d| d <= now))
+                || commit_deadline.is_some_and(|d| d <= now);
             let backoff = retry_at.is_some_and(|t| now < t);
             if due && !backoff {
                 if let Some(job) = core.prepare_flush() {
@@ -432,6 +449,8 @@ impl RingDriver {
                     match core.complete_flush(res) {
                         Ok(_) => {
                             retry_at = None;
+                            // the header carried the commits
+                            commit_deadline = None;
                             // data appended during the flush arrived after `now`
                             deadline = Some(after(now, inner.flush_interval));
                         }
@@ -448,8 +467,13 @@ impl RingDriver {
                 debug_assert!(state != State::Closing, "closing with nothing to flush");
             }
 
-            // wait for a kick (an append crossing kick_at, a barrier, a stall, shutdown) or a timer
-            let wake_at = if backoff { retry_at } else { deadline };
+            // wait for a kick (an append crossing kick_at, a barrier, a stall, shutdown), a commit
+            // or a timer
+            let wake_at = if backoff {
+                retry_at
+            } else {
+                [deadline, commit_deadline].into_iter().flatten().min()
+            };
             inner.kick_at.set(match (backoff, pending) {
                 (true, _) => u64::MAX,
                 // the first append starts the deadline
@@ -459,8 +483,9 @@ impl RingDriver {
             if let Some(t) = wake_at {
                 sleep.as_mut().reset(t);
             }
+            let mut committed = pin!(commit_wake.notify.notified());
             poll_fn(|cx| {
-                if inner.kicked.get() {
+                if inner.kicked.get() || committed.as_mut().poll(cx).is_ready() {
                     return Poll::Ready(());
                 }
                 if wake_at.is_some() && sleep.as_mut().poll(cx).is_ready() {

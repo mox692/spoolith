@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use crate::config::{ChecksumMode, Config};
 use crate::frame::{CorruptFrame, Frame, decode, frame_len, record_crc};
-use crate::header::{FLAG_CHECKSUM_PER_RECORD, FLAG_CLEAN_SHUTDOWN, Header, ReaderSlot};
+use crate::header::{
+    FLAG_CHECKSUM_PER_RECORD, FLAG_CLEAN_SHUTDOWN, Header, MAX_READERS, ReaderSlot,
+};
 use crate::io::{FlushJob, Storage};
 use crate::memory::RingMemory;
 use crate::pos::Geometry;
@@ -463,6 +465,33 @@ impl RingCore {
 
     pub fn recovery_info(&self) -> RecoveryInfo {
         self.recovery_info
+    }
+
+    /// The committed positions of the named readers, in header order.
+    pub fn reader_slots(&self) -> Vec<ReaderSlot> {
+        self.readers.borrow().clone()
+    }
+
+    /// Adds a named reader and returns its index, or None if the header has no room.
+    pub fn add_reader_slot(&self, slot: ReaderSlot) -> Option<usize> {
+        let mut readers = self.readers.borrow_mut();
+        if readers.len() == MAX_READERS {
+            return None;
+        }
+        readers.push(slot);
+        self.header_dirty.set(true);
+        Some(readers.len() - 1)
+    }
+
+    /// Sets the committed position written to the next header. Returns whether it changed.
+    pub fn set_committed(&self, index: usize, committed: u64) -> bool {
+        let slot = &mut self.readers.borrow_mut()[index];
+        if slot.committed == committed {
+            return false;
+        }
+        slot.committed = committed;
+        self.header_dirty.set(true);
+        true
     }
 
     /// The tail of the on-disk header (`[disk_tail, durable)` is readable on disk).
