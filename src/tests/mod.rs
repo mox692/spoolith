@@ -5,6 +5,7 @@ mod commit;
 mod core_basic;
 mod crash_sim;
 mod file_backend;
+mod monitor;
 mod reader;
 mod ring;
 

@@ -8,8 +8,9 @@ use std::cell::Cell;
 use std::fmt;
 use std::io;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 
-use crate::commit::{CommitHandle, encode_name};
+use crate::commit::{Claim, CommitHandle, encode_name};
 use crate::config::invalid;
 use crate::frame::FRAME_HDR;
 use crate::ring::{Inner, ReadError, ReadGuard, Record, Ring, Wait};
@@ -72,7 +73,7 @@ pub struct Reader {
     kind: ReaderKind,
     visibility: Visibility,
     /// The commit slot of a named reader.
-    commit: Option<(usize, CommitHandle)>,
+    commit: Option<Claim>,
 }
 
 impl Ring {
@@ -206,7 +207,7 @@ impl Reader {
 
     /// The handle that commits this reader's position, if it has a name.
     pub fn commit_handle(&self) -> Option<CommitHandle> {
-        self.commit.as_ref().map(|(_, h)| h.clone())
+        self.commit.as_ref().map(|c| c.handle.clone())
     }
 
     /// The position of the next record to read.
@@ -234,6 +235,9 @@ impl Reader {
 
     fn set_pos(&self, pos: u64) {
         self.pos.set(pos);
+        if let Some(c) = &self.commit {
+            c.pos.store(pos, Ordering::Relaxed);
+        }
         if self.kind == ReaderKind::Blocking
             && self
                 .inner
@@ -257,7 +261,7 @@ impl Reader {
         let pos = self.pos.get();
         if pos < mem_low {
             debug_assert_eq!(self.kind, ReaderKind::Lossy, "a blocking reader lagged");
-            self.pos.set(mem_low);
+            self.set_pos(mem_low);
             return Err(ReadError::Lagged {
                 skipped_bytes: mem_low - pos,
             });
@@ -278,8 +282,8 @@ impl fmt::Debug for Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        if let Some((index, _)) = self.commit {
-            self.inner.release_commit_slot(index);
+        if let Some(c) = &self.commit {
+            self.inner.release_commit_slot(c.index);
         }
         // the writer may be stalled on this reader alone
         if self.kind == ReaderKind::Blocking && self.inner.core.reader_stall_at().is_some() {
