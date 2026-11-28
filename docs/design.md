@@ -342,7 +342,7 @@ match msg {
 ```
 
 - 必要に応じて、producer → ring で送った `Vec` を return channel で返却して再利用する（producer 側で alloc し ring thread で free するという cross-thread free を避ける）。これも user 側の工夫。
-- **reader の wake**: ingest が crate の外にあるので、待機中の reader を起こすのは crate 側（`append` か driver）の責務になる。per-record の wake は高いので、wake は「待っている reader がいるときだけ」「driver の 1 回の poll にまとめて」行う（Step 4 で決める）。
+- **reader の wake**: ingest が crate の外にあるので、待機中の reader を起こすのは crate 側の責務になる。`Written` の reader は append で、`Durable` の reader は flush の完了で起こす。append 側は「待っている reader がいるか」のフラグを 1 回読むだけで、最初の append が起こした後は、reader が再び待つまで後続の append は何もしない（reader は起きたときにまとめて読む）。ring が close / fail したら、読み終えた reader の `ready()` は `Err(Closed)` を返す。
 
 ### 6.3 fast path / slow path
 
@@ -1170,7 +1170,7 @@ src/
 1 項目 = 1 commit。各 commit でテストまで通す。
 
 - [x] 4a. local reader の登録と同期の読み出し: `Reader` の登録 / 解除（drop）、`read_with` / `read_batch_with` / `position` / `seek`、Lossy、`Visibility::{Written, Durable}`。cold read が無いので、`pos < mem_low` になったら暫定で `Lagged` を返して `mem_low` へ進める（§9.2、§9.5）
-- [ ] 4b. 待機と wake: reader が async に次のレコードを待つ。`Written` は append で、`Durable` は flush の完了で起こす。待っている reader がいるときだけ、1 回の poll にまとめて起こす（§6.2）
+- [x] 4b. 待機と wake: reader が async に次のレコードを待つ。`Written` は append で、`Durable` は flush の完了で起こす。待っている reader がいるときだけ起こし、起きた reader がまとめて読む（§6.2）
 - [ ] 4c. Blocking reader: 暫定で、reader の pos がメモリ window から外れるセグメント移動を `Stall::Reader` で止める。reader が進んだら writer を起こす（§6.3、§6.4）
 - [ ] 4d. commit の永続化: `CommitHandle`（Send、`fetch_max`）、ヘッダの reader 名とスロット（最大 `max_readers`）、commit だけが変わったときの header-only flush、復旧後の `StartAt::Committed`（§7.1、§9.8）
 - [ ] 4e. 位置の atomic mirror: write / durable / tail / mem_low / reader の pos を `AtomicU64` で公開し、他 thread から観測できるようにする（§7.4 の 3、§9.1）

@@ -95,6 +95,8 @@ pub enum ReadError {
     Corrupt { pos: u64 },
     /// A `Reader` fell behind the memory window and skipped to `mem_low`.
     Lagged { skipped_bytes: u64 },
+    /// The ring is closed (or failed) and a `Reader` has read every record it will ever see.
+    Closed,
 }
 
 impl fmt::Display for ReadError {
@@ -108,6 +110,7 @@ impl fmt::Display for ReadError {
             ReadError::Lagged { skipped_bytes } => {
                 write!(f, "the reader lagged and skipped {skipped_bytes} bytes")
             }
+            ReadError::Closed => f.write_str("the ring is closed and every record has been read"),
         }
     }
 }
@@ -147,6 +150,8 @@ pub(crate) struct Inner {
     flush_target: Cell<u64>,
     /// Woken when a flush completes or the state changes.
     waiters: WakerList,
+    /// Woken by an append or a state change.
+    append_waiters: WakerList,
 }
 
 impl Ring {
@@ -181,6 +186,7 @@ impl Ring {
             driver_waker: Cell::new(None),
             flush_target: Cell::new(0),
             waiters: WakerList::default(),
+            append_waiters: WakerList::default(),
         });
         Ok((
             Ring {
@@ -199,6 +205,10 @@ impl Ring {
             Ok(pos) => {
                 if inner.core.write_pos() >= inner.kick_at.get() {
                     inner.kick();
+                }
+                // the first append wakes the readers; later ones see an empty list until they wait again
+                if inner.append_waiters.armed.get() {
+                    inner.append_waiters.wake_all();
                 }
                 Ok(pos)
             }
@@ -529,7 +539,7 @@ impl Inner {
             self.refresh_blocked();
             self.core.request_clean_shutdown();
             self.kick();
-            self.waiters.wake_all();
+            self.wake_state_change();
         }
     }
 
@@ -537,14 +547,29 @@ impl Inner {
         self.state.set(State::Closed);
         // no flush is in flight, so the I/O thread exits right away
         drop(self.backend.take());
-        self.waiters.wake_all();
+        self.wake_state_change();
     }
 
     fn fail(&self, err: io::Error) {
         self.failure.replace(Some(Arc::new(err)));
         self.state.set(State::Failed);
         self.refresh_blocked();
+        self.wake_state_change();
+    }
+
+    fn wake_state_change(&self) {
         self.waiters.wake_all();
+        self.append_waiters.wake_all();
+    }
+
+    /// Appends are accepted, so the write position may still advance.
+    pub(crate) fn is_open(&self) -> bool {
+        self.state.get() == State::Open
+    }
+
+    /// The durable position may still advance (the ring is open or flushing what is left).
+    pub(crate) fn may_flush(&self) -> bool {
+        matches!(self.state.get(), State::Open | State::Closing)
     }
 
     fn failure(&self) -> io::Error {
@@ -575,11 +600,14 @@ impl Drop for ReadGuard<'_> {
     }
 }
 
-/// Wakers of the tasks waiting in `Wait`. Single-threaded, so no lock (section 7.4).
+/// Wakers of the tasks waiting in `Wait`. Single-threaded, so no lock.
 #[derive(Default)]
-struct WakerList {
+pub(crate) struct WakerList {
     slots: RefCell<Vec<Option<Waker>>>,
     free: RefCell<Vec<usize>>,
+    /// A waker may have been registered since the last `wake_all`. Lets the append path skip the
+    /// list with one load.
+    armed: Cell<bool>,
 }
 
 impl WakerList {
@@ -595,6 +623,7 @@ impl WakerList {
             Some(w) if w.will_wake(waker) => {}
             slot => *slot = Some(waker.clone()),
         }
+        self.armed.set(true);
     }
 
     fn remove(&self, key: usize) {
@@ -603,6 +632,7 @@ impl WakerList {
     }
 
     fn wake_all(&self) {
+        self.armed.set(false);
         // take them first: waking must not happen while the list is borrowed
         let wakers: Vec<Waker> = self
             .slots
@@ -617,20 +647,35 @@ impl WakerList {
 }
 
 /// Resolves once `ready` returns `Some`. Checked again whenever a flush completes or the state
-/// changes.
-struct Wait<F> {
+/// changes (`Wait::new`), or whenever a record is appended or the state changes
+/// (`Wait::on_append`).
+pub(crate) struct Wait<F> {
     inner: Rc<Inner>,
+    list: fn(&Inner) -> &WakerList,
     key: Option<usize>,
     ready: F,
 }
 
 impl<F> Wait<F> {
-    fn new<T>(inner: Rc<Inner>, ready: F) -> Self
+    pub(crate) fn new<T>(inner: Rc<Inner>, ready: F) -> Self
     where
         F: FnMut(&Inner) -> Option<T>,
     {
         Wait {
             inner,
+            list: |inner| &inner.waiters,
+            key: None,
+            ready,
+        }
+    }
+
+    pub(crate) fn on_append<T>(inner: Rc<Inner>, ready: F) -> Self
+    where
+        F: FnMut(&Inner) -> Option<T>,
+    {
+        Wait {
+            inner,
+            list: |inner| &inner.append_waiters,
             key: None,
             ready,
         }
@@ -644,11 +689,11 @@ impl<T, F: FnMut(&Inner) -> Option<T> + Unpin> Future for Wait<F> {
         let this = self.get_mut();
         if let Some(v) = (this.ready)(&this.inner) {
             if let Some(k) = this.key.take() {
-                this.inner.waiters.remove(k);
+                (this.list)(&this.inner).remove(k);
             }
             return Poll::Ready(v);
         }
-        this.inner.waiters.register(&mut this.key, cx.waker());
+        (this.list)(&this.inner).register(&mut this.key, cx.waker());
         Poll::Pending
     }
 }
@@ -656,7 +701,7 @@ impl<T, F: FnMut(&Inner) -> Option<T> + Unpin> Future for Wait<F> {
 impl<F> Drop for Wait<F> {
     fn drop(&mut self) {
         if let Some(k) = self.key.take() {
-            self.inner.waiters.remove(k);
+            (self.list)(&self.inner).remove(k);
         }
     }
 }

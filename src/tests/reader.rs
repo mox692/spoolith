@@ -1,6 +1,12 @@
-//! Local readers (Step 4a) on a Ring over a SimDisk.
+//! Local readers on a Ring over a SimDisk.
 
-use tokio::task::spawn_local;
+use std::cell::RefCell;
+use std::pin::pin;
+use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use tokio::task::{spawn_local, yield_now};
 
 use super::ring::{config, new_disk, open, runtime};
 use super::{MAX_PAYLOAD, Records, S, payload};
@@ -181,4 +187,159 @@ fn reader_outlives_the_ring() {
         (reader, oracle)
     });
     assert_eq!(read_all(&mut reader), oracle);
+}
+
+/// Collects records with `ready` + `read_with` until `ready` returns an error
+async fn collect_until_closed(mut reader: Reader, out: Rc<RefCell<Records>>) -> ReadError {
+    loop {
+        if let Err(e) = reader.ready().await {
+            return e;
+        }
+        while let Some(r) = reader.read_with(|r| (r.pos, r.data.to_vec())).unwrap() {
+            out.borrow_mut().push(r);
+        }
+    }
+}
+
+async fn within_timeout<T>(f: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), f)
+        .await
+        .expect("timed out")
+}
+
+#[test]
+fn ready_is_pending_until_append() {
+    let cfg = config(4, 11, 2);
+    let disk = new_disk(&cfg);
+    let (ring, _driver) = open(&cfg, &disk);
+    let mut reader = ring.reader(ReaderOptions::default());
+    let mut cx = Context::from_waker(Waker::noop());
+    {
+        let mut ready = pin!(reader.ready());
+        assert!(ready.as_mut().poll(&mut cx).is_pending());
+        ring.try_append(&[1; 10]).unwrap();
+        assert_eq!(ready.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+    }
+    assert_eq!(read_all(&mut reader).len(), 1);
+}
+
+/// Waiting readers are woken by appends, a few records at a time
+#[test]
+fn waiting_readers_are_woken_by_appends() {
+    let cfg = config(4, 11, 3);
+    let disk = new_disk(&cfg);
+    runtime().block_on(async {
+        let (ring, driver) = open(&cfg, &disk);
+        let driver = spawn_local(driver.run());
+        let outs: Vec<Rc<RefCell<Records>>> = (0..3).map(|_| Rc::default()).collect();
+        let tasks: Vec<_> = outs
+            .iter()
+            .map(|out| {
+                spawn_local(collect_until_closed(
+                    ring.reader(ReaderOptions::default()),
+                    out.clone(),
+                ))
+            })
+            .collect();
+        yield_now().await;
+        let mut oracle = Vec::new();
+        for i in 0..20 {
+            append_all(&ring, &mut oracle, [100 + i]);
+            if i % 3 == 0 {
+                yield_now().await;
+            }
+        }
+        within_timeout(async {
+            while outs.iter().any(|o| o.borrow().len() < oracle.len()) {
+                yield_now().await;
+            }
+        })
+        .await;
+        ring.shutdown().await.unwrap();
+        for (task, out) in tasks.into_iter().zip(&outs) {
+            assert_eq!(within_timeout(task).await.unwrap(), ReadError::Closed);
+            assert_eq!(*out.borrow(), oracle);
+        }
+        driver.await.unwrap().unwrap();
+    });
+}
+
+/// A durable reader is woken by the flush, not by the append
+#[test]
+fn durable_reader_is_woken_by_flush() {
+    let cfg = config(4, 11, 2);
+    let disk = new_disk(&cfg);
+    runtime().block_on(async {
+        let (ring, driver) = open(&cfg, &disk);
+        let driver = spawn_local(driver.run());
+        let out = Rc::default();
+        let reader = ring.reader(ReaderOptions {
+            visibility: Visibility::Durable,
+            start: StartAt::Latest,
+        });
+        let task = spawn_local(collect_until_closed(reader, Rc::clone(&out)));
+        let mut oracle = Vec::new();
+        append_all(&ring, &mut oracle, [100, 200]);
+        for _ in 0..10 {
+            yield_now().await;
+        }
+        assert!(out.borrow().is_empty());
+        ring.flush().await.unwrap();
+        within_timeout(async {
+            while out.borrow().len() < oracle.len() {
+                yield_now().await;
+            }
+        })
+        .await;
+        assert_eq!(*out.borrow(), oracle);
+        ring.shutdown().await.unwrap();
+        assert_eq!(within_timeout(task).await.unwrap(), ReadError::Closed);
+        driver.await.unwrap().unwrap();
+    });
+}
+
+/// A reader waiting on an empty ring sees `Closed` once the ring shuts down
+#[test]
+fn shutdown_wakes_waiting_readers() {
+    let cfg = config(4, 11, 2);
+    let disk = new_disk(&cfg);
+    runtime().block_on(async {
+        let (ring, driver) = open(&cfg, &disk);
+        let driver = spawn_local(driver.run());
+        let written = spawn_local(collect_until_closed(
+            ring.reader(ReaderOptions::default()),
+            Rc::default(),
+        ));
+        let durable = spawn_local(collect_until_closed(
+            ring.reader(oldest(Visibility::Durable)),
+            Rc::default(),
+        ));
+        yield_now().await;
+        ring.shutdown().await.unwrap();
+        assert_eq!(within_timeout(written).await.unwrap(), ReadError::Closed);
+        assert_eq!(within_timeout(durable).await.unwrap(), ReadError::Closed);
+        driver.await.unwrap().unwrap();
+    });
+}
+
+/// `ready` resolves for a lagged reader, and the read reports the skip
+#[test]
+fn ready_resolves_when_lagged() {
+    let cfg = config(2, 5, 1);
+    let disk = new_disk(&cfg);
+    runtime().block_on(async {
+        let (ring, driver) = open(&cfg, &disk);
+        let driver = spawn_local(driver.run());
+        let mut reader = ring.reader(oldest(Visibility::Written));
+        for i in 0..8 {
+            ring.append(&payload(i, MAX_PAYLOAD)).await.unwrap();
+        }
+        within_timeout(reader.ready()).await.unwrap();
+        assert!(matches!(
+            reader.read_with(|_| ()),
+            Err(ReadError::Lagged { .. })
+        ));
+        ring.shutdown().await.unwrap();
+        driver.await.unwrap().unwrap();
+    });
 }
