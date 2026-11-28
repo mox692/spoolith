@@ -44,8 +44,37 @@ pub(crate) trait IoBackend {
     fn submit_flush(&self, job: FlushJob) -> FlushDone;
 }
 
+/// Runs flush jobs on one Storage. After a failed job, the next one reopens the storage first:
+/// the retry must not trust the fd that reported the error (section 13).
+pub(crate) struct Flusher<S> {
+    pub storage: S,
+    hdr_buf: Box<HeaderBuf>,
+    failed: bool,
+}
+
+impl<S: Storage> Flusher<S> {
+    pub fn new(storage: S) -> Self {
+        Flusher {
+            storage,
+            hdr_buf: Box::new([0; crate::header::HEADER_SIZE]),
+            failed: false,
+        }
+    }
+
+    pub fn flush(&mut self, mem: &RingMemory, job: FlushJob) -> io::Result<u64> {
+        let res = if self.failed {
+            self.storage.reopen()
+        } else {
+            Ok(())
+        }
+        .and_then(|()| run_flush(&mut self.storage, mem, job, &mut self.hdr_buf));
+        self.failed = res.is_err();
+        res
+    }
+}
+
 /// Steps of flush n (section 8.1): write data -> write header -> sync once.
-pub(crate) fn run_flush<S: Storage>(
+fn run_flush<S: Storage>(
     storage: &mut S,
     mem: &RingMemory,
     mut job: FlushJob,

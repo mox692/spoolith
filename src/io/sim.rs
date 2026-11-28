@@ -2,6 +2,11 @@
 //!
 //! Holds a "durable image" and a "list of not-yet-synced writes". `crash` applies a random subset
 //! of the not-yet-synced writes to the image, including sector-granular tearing.
+//!
+//! A failed sync models Linux: the failed pages are marked clean, so the not-yet-synced writes
+//! never reach the disk unless they are written again, although reads still see them. A sync
+//! on the same handle then reports success without persisting anything until `reopen`. This is
+//! stricter than Linux, so that a retry that skips the reopen or the rewrite loses data here.
 
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -26,6 +31,8 @@ struct State {
     ops_until_crash: Option<u64>,
     /// Make the next operation fail with an I/O error exactly once.
     fail_next: bool,
+    /// Make the next sync fail with an I/O error exactly once.
+    fail_next_sync: bool,
     /// Make every write / sync fail until cleared.
     fail_always: bool,
 }
@@ -40,6 +47,7 @@ impl SimDisk {
                 pending: Vec::new(),
                 ops_until_crash: None,
                 fail_next: false,
+                fail_next_sync: false,
                 fail_always: false,
             })),
         }
@@ -57,7 +65,10 @@ impl SimDisk {
     }
 
     pub fn storage(&self) -> SimStorage {
-        SimStorage { disk: self.clone() }
+        SimStorage {
+            disk: self.clone(),
+            poisoned: false,
+        }
     }
 
     pub fn crash_after(&self, ops: u64) {
@@ -66,6 +77,10 @@ impl SimDisk {
 
     pub fn fail_next(&self) {
         self.state.lock().unwrap().fail_next = true;
+    }
+
+    pub fn fail_next_sync(&self) {
+        self.state.lock().unwrap().fail_next_sync = true;
     }
 
     pub fn fail_always(&self, fail: bool) {
@@ -108,6 +123,8 @@ impl SimDisk {
 
 pub(crate) struct SimStorage {
     disk: SimDisk,
+    /// A sync failed on this handle and it has not been reopened.
+    poisoned: bool,
 }
 
 impl SimStorage {
@@ -144,11 +161,34 @@ impl Storage for SimStorage {
 
     fn sync(&mut self) -> io::Result<()> {
         let mut st = self.disk.state.lock().unwrap();
-        Self::begin_op(&mut st)?;
         let st = &mut *st;
+        let res = Self::begin_op(st).and_then(|()| {
+            if std::mem::take(&mut st.fail_next_sync) {
+                Err(io::Error::other("injected sync error"))
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = res {
+            // on a crash, `crash` decides which of the pending writes reached the disk
+            if st.ops_until_crash != Some(0) {
+                st.pending.clear();
+                self.poisoned = true;
+            }
+            return Err(e);
+        }
+        if self.poisoned {
+            st.pending.clear();
+            return Ok(());
+        }
         for (off, data) in st.pending.drain(..) {
             st.durable[off as usize..off as usize + data.len()].copy_from_slice(&data);
         }
+        Ok(())
+    }
+
+    fn reopen(&mut self) -> io::Result<()> {
+        self.poisoned = false;
         Ok(())
     }
 }

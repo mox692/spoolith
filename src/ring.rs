@@ -32,7 +32,7 @@ use crate::io::{IoBackend, Storage};
 /// When the last handle is dropped, the ring shuts down as if `shutdown` had been called: the
 /// driver flushes what is left, writes the clean-shutdown header, and exits.
 pub struct Ring {
-    inner: Rc<Inner>,
+    pub(crate) inner: Rc<Inner>,
 }
 
 /// Runs the flushes of a ring. Must be polled, typically with
@@ -93,6 +93,8 @@ pub enum ReadError {
     InvalidPosition,
     /// The frame at `pos` is corrupt (a bad length, or a per-record crc mismatch).
     Corrupt { pos: u64 },
+    /// A `Reader` fell behind the memory window and skipped to `mem_low`.
+    Lagged { skipped_bytes: u64 },
 }
 
 impl fmt::Display for ReadError {
@@ -103,6 +105,9 @@ impl fmt::Display for ReadError {
             }
             ReadError::InvalidPosition => f.write_str("invalid position"),
             ReadError::Corrupt { pos } => write!(f, "corrupt record at {pos}"),
+            ReadError::Lagged { skipped_bytes } => {
+                write!(f, "the reader lagged and skipped {skipped_bytes} bytes")
+            }
         }
     }
 }
@@ -119,8 +124,8 @@ enum State {
     Failed,
 }
 
-struct Inner {
-    core: RingCore,
+pub(crate) struct Inner {
+    pub(crate) core: RingCore,
     /// Dropped (and the I/O thread joined) when the driver exits.
     backend: RefCell<Option<ThreadBackend>>,
     flush_interval: Duration,
@@ -289,20 +294,7 @@ impl Ring {
             });
         }
         let _guard = ReadGuard::new(&self.inner);
-        let mut f = Some(f);
-        let mut pos = pos;
-        while pos < write {
-            let at = pos;
-            let read = core.read_hot(at, |data| {
-                f.take().expect("read twice")(Record { pos: at, data })
-            });
-            match read {
-                Ok(HotRead::Record { out, .. }) => return Ok(Some(out)),
-                Ok(HotRead::SegmentEnd { next }) => pos = next,
-                Err(_) => return Err(ReadError::Corrupt { pos: at }),
-            }
-        }
-        Ok(None)
+        Ok(self.inner.read_record(pos, write, f)?.1)
     }
 
     /// The next record is written here.
@@ -479,6 +471,29 @@ impl Drop for RingDriver {
 }
 
 impl Inner {
+    /// Reads the first record in `[pos, end)` from the memory window, skipping segment-end
+    /// markers, and returns the position after it. The caller holds a `ReadGuard`.
+    pub(crate) fn read_record<R>(
+        &self,
+        mut pos: u64,
+        end: u64,
+        f: impl FnOnce(Record<'_>) -> R,
+    ) -> Result<(u64, Option<R>), ReadError> {
+        let mut f = Some(f);
+        while pos < end {
+            let at = pos;
+            let read = self.core.read_hot(at, |data| {
+                f.take().expect("read twice")(Record { pos: at, data })
+            });
+            match read {
+                Ok(HotRead::Record { next, out }) => return Ok((next, Some(out))),
+                Ok(HotRead::SegmentEnd { next }) => pos = next,
+                Err(_) => return Err(ReadError::Corrupt { pos: at }),
+            }
+        }
+        Ok((pos, None))
+    }
+
     fn kick(&self) {
         self.kick_at.set(u64::MAX);
         self.kicked.set(true);
@@ -543,10 +558,10 @@ impl Inner {
 }
 
 /// Blocks appends while a `read_hot` closure borrows the ring memory.
-struct ReadGuard<'a>(&'a Inner);
+pub(crate) struct ReadGuard<'a>(&'a Inner);
 
 impl<'a> ReadGuard<'a> {
-    fn new(inner: &'a Inner) -> Self {
+    pub(crate) fn new(inner: &'a Inner) -> Self {
         inner.reading.set(inner.reading.get() + 1);
         inner.refresh_blocked();
         ReadGuard(inner)
