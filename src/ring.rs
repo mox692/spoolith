@@ -60,7 +60,8 @@ impl Record<'_> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppendError {
-    /// The runway is full until a flush completes. Only `try_append` returns this; `append` waits.
+    /// No room until a flush completes or a blocking reader moves on. Only `try_append` returns
+    /// this; `append` waits.
     Full,
     /// The payload is longer than `Ring::max_payload`.
     TooLarge,
@@ -220,10 +221,12 @@ impl Ring {
     fn append_error(&self, e: core::AppendError) -> AppendError {
         let inner = &*self.inner;
         match e {
-            core::AppendError::Stall(_) => {
+            core::AppendError::Stall(core::Stall::Durability) => {
                 inner.request_flush(inner.core.write_pos());
                 AppendError::Full
             }
+            // a flush does not help; the reader wakes the writer when it reaches `reader_stall_at`
+            core::AppendError::Stall(core::Stall::Reader) => AppendError::Full,
             core::AppendError::TooLarge => AppendError::TooLarge,
             core::AppendError::Blocked => {
                 // appending could reuse the memory the closure is borrowing
@@ -239,7 +242,8 @@ impl Ring {
         }
     }
 
-    /// Appends a record and returns its position. If the runway is full, waits for a flush.
+    /// Appends a record and returns its position. If there is no room, waits for a flush or for
+    /// the blocking readers to move on.
     pub async fn append(&self, payload: &[u8]) -> Result<u64, AppendError> {
         loop {
             match self.try_append(payload) {
@@ -247,8 +251,14 @@ impl Ring {
                 res => return res,
             }
             let durable = self.inner.core.durable();
+            let on_reader = self.inner.core.reader_stall_at().is_some();
             Wait::new(self.inner.clone(), move |inner| {
-                (inner.core.durable() != durable || inner.state.get() != State::Open).then_some(())
+                let moved = if on_reader {
+                    inner.core.reader_stall_at().is_none()
+                } else {
+                    inner.core.durable() != durable
+                };
+                (moved || inner.state.get() != State::Open).then_some(())
             })
             .await;
         }
@@ -555,6 +565,12 @@ impl Inner {
         self.state.set(State::Failed);
         self.refresh_blocked();
         self.wake_state_change();
+    }
+
+    /// A blocking reader reached the position the writer is stalled on, or went away.
+    pub(crate) fn release_reader_stall(&self) {
+        self.core.clear_reader_stall();
+        self.waiters.wake_all();
     }
 
     fn wake_state_change(&self) {

@@ -19,6 +19,7 @@ fn oldest(visibility: Visibility) -> ReaderOptions {
     ReaderOptions {
         visibility,
         start: StartAt::Oldest,
+        ..Default::default()
     }
 }
 
@@ -276,6 +277,7 @@ fn durable_reader_is_woken_by_flush() {
         let reader = ring.reader(ReaderOptions {
             visibility: Visibility::Durable,
             start: StartAt::Latest,
+            ..Default::default()
         });
         let task = spawn_local(collect_until_closed(reader, Rc::clone(&out)));
         let mut oracle = Vec::new();

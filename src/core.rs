@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::io;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use crate::config::{ChecksumMode, Config};
@@ -26,6 +27,9 @@ pub(crate) enum AppendError {
 pub(crate) enum Stall {
     /// The runway is full (I2). Wait for a flush to complete.
     Durability,
+    /// Moving to the next segment would drop data a blocking reader has not read yet from the
+    /// memory window. Wait for the reader to reach `reader_stall_at`.
+    Reader,
 }
 
 impl From<Stall> for AppendError {
@@ -106,6 +110,10 @@ pub(crate) struct RingCore {
     /// Once everything is durable, write a header-only flush with CLEAN_SHUTDOWN (section 13).
     clean_requested: Cell<bool>,
     clean_written: Cell<bool>,
+    /// Positions of the blocking readers. A reader unregisters by dropping its `Rc`.
+    blocking_readers: RefCell<Vec<Weak<Cell<u64>>>>,
+    /// Set while the writer is stalled on a blocking reader: the position the readers must reach.
+    reader_stall_at: Cell<Option<u64>>,
 }
 
 impl RingCore {
@@ -176,6 +184,8 @@ impl RingCore {
             appends_blocked: Cell::new(false),
             clean_requested: Cell::new(false),
             clean_written: Cell::new(false),
+            blocking_readers: RefCell::new(Vec::new()),
+            reader_stall_at: Cell::new(None),
         };
         core.recompute_limit();
         core
@@ -210,6 +220,7 @@ impl RingCore {
         if need > self.geo.seg_size() {
             return Err(AppendError::TooLarge);
         }
+        self.reader_stall_at.set(None);
         self.recompute_limit();
         let w = self.write.get();
         if w + need <= self.limit.get() {
@@ -225,6 +236,11 @@ impl RingCore {
         if seg_end > budget {
             return Err(Stall::Durability.into());
         }
+        let mem_low = self.geo.mem_low(self.mem_valid_low, seg_end);
+        if mem_low > self.min_blocking_pos() {
+            self.reader_stall_at.set(Some(mem_low));
+            return Err(Stall::Reader.into());
+        }
         if w < seg_end {
             // SAFETY: [w, w + 8) is at or after write and within the current segment (by alignment the remainder is 0 or >= 8).
             unsafe { self.mem.write_end_marker(self.geo.mem_off(w)) };
@@ -232,8 +248,7 @@ impl RingCore {
         self.write.set(seg_end);
         self.seg_end.set(seg_end + self.geo.seg_size());
         self.tail.set(self.geo.tail(self.tail_floor, seg_end));
-        self.mem_low
-            .set(self.geo.mem_low(self.mem_valid_low, seg_end));
+        self.mem_low.set(mem_low);
         self.recompute_limit();
         if seg_end + need > budget {
             // We moved but the record still does not fit (happens with R = 1). Stalling without
@@ -242,6 +257,36 @@ impl RingCore {
             return Err(Stall::Durability.into());
         }
         Ok(())
+    }
+
+    fn min_blocking_pos(&self) -> u64 {
+        let mut min = u64::MAX;
+        self.blocking_readers
+            .borrow_mut()
+            .retain(|r| match r.upgrade() {
+                Some(pos) => {
+                    min = min.min(pos.get());
+                    true
+                }
+                None => false,
+            });
+        min
+    }
+
+    /// Registers a blocking reader at `pos`, which must be at or after `mem_low`.
+    pub fn register_blocking_reader(&self, pos: &Rc<Cell<u64>>) {
+        debug_assert!(pos.get() >= self.mem_low.get());
+        self.blocking_readers.borrow_mut().push(Rc::downgrade(pos));
+    }
+
+    /// While the writer is stalled on a blocking reader: the position it is waiting for.
+    pub fn reader_stall_at(&self) -> Option<u64> {
+        self.reader_stall_at.get()
+    }
+
+    /// A blocking reader reached `reader_stall_at` (or went away); the writer may retry.
+    pub fn clear_reader_stall(&self) {
+        self.reader_stall_at.set(None);
     }
 
     fn recompute_limit(&self) {
@@ -459,5 +504,14 @@ impl RingCore {
             seg_end.min(durable + self.geo.runway_bytes())
         };
         assert_eq!(self.limit.get(), limit);
+        for r in self.blocking_readers.borrow().iter() {
+            if let Some(pos) = r.upgrade() {
+                assert!(
+                    pos.get() >= mem_low,
+                    "blocking reader at {} < mem_low={mem_low}",
+                    pos.get()
+                );
+            }
+        }
     }
 }
