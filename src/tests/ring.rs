@@ -15,7 +15,7 @@ use crate::ring::{AppendError, ReadError, Ring, RingDriver};
 
 const SEG: u64 = S as u64;
 
-fn runtime() -> LocalRuntime {
+pub(super) fn runtime() -> LocalRuntime {
     Builder::new_current_thread()
         .enable_time()
         .build_local(LocalOptions::default())
@@ -23,7 +23,7 @@ fn runtime() -> LocalRuntime {
 }
 
 /// Flushes only on barriers, stalls and shutdown: the interval and threshold never fire.
-fn config(m: u32, d: u32, r: u32) -> Config {
+pub(super) fn config(m: u32, d: u32, r: u32) -> Config {
     let mut cfg = small_config(m, d, r);
     cfg.flush_interval = Duration::from_secs(3600);
     cfg.flush_threshold = u64::MAX;
@@ -31,7 +31,7 @@ fn config(m: u32, d: u32, r: u32) -> Config {
     cfg
 }
 
-fn new_disk(cfg: &Config) -> SimDisk {
+pub(super) fn new_disk(cfg: &Config) -> SimDisk {
     let flags = match cfg.checksum {
         ChecksumMode::None => 0,
         ChecksumMode::PerRecord => FLAG_CHECKSUM_PER_RECORD,
@@ -39,7 +39,7 @@ fn new_disk(cfg: &Config) -> SimDisk {
     SimDisk::formatted(&cfg.geometry().unwrap(), flags)
 }
 
-fn open(cfg: &Config, disk: &SimDisk) -> (Ring, RingDriver) {
+pub(super) fn open(cfg: &Config, disk: &SimDisk) -> (Ring, RingDriver) {
     Ring::with_storage(cfg, disk.storage()).unwrap()
 }
 

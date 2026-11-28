@@ -3,6 +3,7 @@
 mod core_basic;
 mod crash_sim;
 mod file_backend;
+mod reader;
 mod ring;
 
 use std::io;

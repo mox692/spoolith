@@ -7,6 +7,7 @@ mod header;
 mod io;
 mod memory;
 mod pos;
+mod reader;
 mod recovery;
 mod ring;
 
@@ -15,4 +16,5 @@ mod tests;
 
 pub use config::{ChecksumMode, Config, IoConfig, Preallocate, SyncMode};
 pub use core::RecoveryInfo;
+pub use reader::{Reader, ReaderOptions, StartAt, Visibility};
 pub use ring::{AppendError, ReadError, Record, Ring, RingDriver};

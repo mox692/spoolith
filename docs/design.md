@@ -1132,7 +1132,7 @@ src/
     prealloc.rs   事前確保（ZeroFill / Fallocate）                                  [済]
     sim.rs        SimDisk / SimStorage（Storage 層でクラッシュと I/O エラーを注入）  [済]
     (SimBackend)  IoBackend としてのシミュレーション（遅延の注入、§7.3）            [未]
-  reader.rs       reader の状態、Lossy / Blocking、remote pump、commit              [未]
+  reader.rs       reader の状態、Lossy / Blocking、remote pump、commit              [一部]
   cold.rs         cold read（ディスクからの読み出し）                               [未]
   shared.rs       SharedSlice（zero-copy の受け渡し、lease の寿命管理）             [未]
   io/direct.rs    O_DIRECT backend、sync_file_range / fadvise                       [未]
@@ -1149,7 +1149,7 @@ src/
 | M1 | 1 | コア: 位置演算、frame、メモリ、ヘッダ、config、`RingCore`（append / flush の準備と完了 / hot read）、per-record CRC | 完了 |
 | M1 | 2 | ThreadBackend での flush、ヘッダ書き込み、クラッシュからの復旧（`warm_segments`、R を増やしたときの header-only flush を含む）、SimDisk によるクラッシュシミュレーション | 完了 |
 | M2 | 3 | tokio への組み込み: `append`、barrier（`flush`）、`shutdown`、`RingDriver`。ingest は user 側（§6.1） | 完了 |
-| M2 | 4 | reader（Lossy / Blocking）、remote pump、commit の永続化 | 未着手 |
+| M2 | 4 | reader（Lossy / Blocking）、remote pump、commit の永続化 | 一部（下記） |
 | M3 | 5 | cold read | 未着手 |
 | M3 | 6 | SharedSlice（zero-copy の受け渡し） | 未着手 |
 | 後回し | 7 | O_DIRECT、事前確保の Linux 向けの方式、sync_file_range / fadvise | 一部（`Preallocate::Fallocate` は実装済み） |
@@ -1169,7 +1169,7 @@ src/
 
 1 項目 = 1 commit。各 commit でテストまで通す。
 
-- [ ] 4a. local reader の登録と同期の読み出し: `Reader` の登録 / 解除（drop）、`read_with` / `read_batch_with` / `position` / `seek`、Lossy、`Visibility::{Written, Durable}`。cold read が無いので、`pos < mem_low` になったら暫定で `Lagged` を返して `mem_low` へ進める（§9.2、§9.5）
+- [x] 4a. local reader の登録と同期の読み出し: `Reader` の登録 / 解除（drop）、`read_with` / `read_batch_with` / `position` / `seek`、Lossy、`Visibility::{Written, Durable}`。cold read が無いので、`pos < mem_low` になったら暫定で `Lagged` を返して `mem_low` へ進める（§9.2、§9.5）
 - [ ] 4b. 待機と wake: reader が async に次のレコードを待つ。`Written` は append で、`Durable` は flush の完了で起こす。待っている reader がいるときだけ、1 回の poll にまとめて起こす（§6.2）
 - [ ] 4c. Blocking reader: 暫定で、reader の pos がメモリ window から外れるセグメント移動を `Stall::Reader` で止める。reader が進んだら writer を起こす（§6.3、§6.4）
 - [ ] 4d. commit の永続化: `CommitHandle`（Send、`fetch_max`）、ヘッダの reader 名とスロット（最大 `max_readers`）、commit だけが変わったときの header-only flush、復旧後の `StartAt::Committed`（§7.1、§9.8）
