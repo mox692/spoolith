@@ -17,6 +17,7 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::mpsc as std_mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,7 @@ use tokio::runtime::{Builder, LocalOptions};
 use tokio::sync::mpsc;
 use tokio::task::spawn_local;
 
+use crate::common::probe::{Probe, ProbeResult};
 use crate::common::{self, Metric};
 
 const PAYLOADS: [usize; 4] = [16, 64, 256, 1024];
@@ -48,6 +50,7 @@ struct Outcome {
     elapsed: Duration,
     /// Appends that found the runway full and had to wait for the disk.
     stalls: u64,
+    probe: ProbeResult,
 }
 
 /// All cases, in table order.
@@ -123,7 +126,7 @@ impl common::Case for Case {
         // the file is 64 MiB; do not keep one per run until the parent cleans up
         std::fs::remove_file(&path)?;
         let secs = out.elapsed.as_secs_f64();
-        Ok(vec![
+        let mut metrics = vec![
             Metric::new(
                 "appends_per_sec",
                 "appends/s",
@@ -146,7 +149,9 @@ impl common::Case for Case {
                 secs * 1e9 / out.appends as f64,
             ),
             Metric::new("stalls", "stalled", "count", 0, out.stalls as f64),
-        ])
+        ];
+        metrics.extend(out.probe.metrics(out.appends));
+        Ok(metrics)
     }
 }
 
@@ -180,6 +185,8 @@ fn run(case: &Case, cfg: Config, duration: Duration) -> io::Result<Outcome> {
         }
         Source::Channel => {
             let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4096);
+            // the producer must outlive the probe on the ring thread, which samples its CPU
+            let (release_tx, release_rx) = std_mpsc::channel::<()>();
             let payload = vec![0xa5u8; case.payload];
             let producer = thread::Builder::new()
                 .name("producer".into())
@@ -196,10 +203,13 @@ fn run(case: &Case, cfg: Config, duration: Duration) -> io::Result<Outcome> {
                             break;
                         }
                     }
+                    drop(tx);
+                    // returns once the ring thread is done measuring, or has failed
+                    let _ = release_rx.recv();
                 })?;
-            let ring = thread::Builder::new()
-                .name("ring".into())
-                .spawn(move || ring_thread(cfg, |ring| channel(ring, &mut rx)))?;
+            let ring = thread::Builder::new().name("ring".into()).spawn(move || {
+                ring_thread(cfg, |ring| channel(ring, &mut rx, duration, release_tx))
+            })?;
             producer.join().unwrap();
             ring.join().unwrap()
         }
@@ -232,6 +242,7 @@ async fn direct(ring: Ring, payload: usize, duration: Duration) -> io::Result<Ou
     let mut appends = 0u64;
     let mut stalls = 0u64;
     let first = ring.write_pos();
+    let probe = Probe::start(&["ring", "ring-flush"], duration)?;
     let start = Instant::now();
     loop {
         for _ in 0..256 {
@@ -246,20 +257,29 @@ async fn direct(ring: Ring, payload: usize, duration: Duration) -> io::Result<Ou
             break;
         }
     }
+    let elapsed = start.elapsed();
     Ok(Outcome {
         appends,
         bytes: ring.write_pos() - first,
-        elapsed: start.elapsed(),
+        elapsed,
         stalls,
+        probe: probe.finish()?,
     })
 }
 
-/// Appends whatever the producer thread sends, like the example's ingest task.
-async fn channel(ring: Ring, rx: &mut mpsc::Receiver<Vec<u8>>) -> io::Result<Outcome> {
+/// Appends whatever the producer thread sends, like the example's ingest task. `release` lets
+/// the producer exit once it has been measured.
+async fn channel(
+    ring: Ring,
+    rx: &mut mpsc::Receiver<Vec<u8>>,
+    duration: Duration,
+    release: std_mpsc::Sender<()>,
+) -> io::Result<Outcome> {
     let mut batch = Vec::with_capacity(512);
     let mut appends = 0u64;
     let mut stalls = 0u64;
     let first = ring.write_pos();
+    let probe = Probe::start(&["ring", "ring-flush", "producer"], duration)?;
     let start = Instant::now();
     while rx.recv_many(&mut batch, 512).await > 0 {
         for p in batch.drain(..) {
@@ -270,10 +290,14 @@ async fn channel(ring: Ring, rx: &mut mpsc::Receiver<Vec<u8>>) -> io::Result<Out
             appends += 1;
         }
     }
+    let elapsed = start.elapsed();
+    let probe = probe.finish()?;
+    let _ = release.send(());
     Ok(Outcome {
         appends,
         bytes: ring.write_pos() - first,
-        elapsed: start.elapsed(),
+        elapsed,
         stalls,
+        probe,
     })
 }

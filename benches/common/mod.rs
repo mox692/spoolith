@@ -11,7 +11,11 @@
 //!     [--filter GLOB] [--format table|json] [--out PATH]
 //! ```
 
+pub mod cpu;
 pub mod env;
+pub mod mem;
+pub mod probe;
+mod procfs;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -43,6 +47,8 @@ pub struct Metric {
     /// Decimals in the table.
     pub precision: usize,
     pub value: f64,
+    /// Shown in the table; otherwise only in the JSON.
+    pub table: bool,
 }
 
 impl Metric {
@@ -54,7 +60,14 @@ impl Metric {
             unit: unit.into(),
             precision,
             value,
+            table: true,
         }
+    }
+
+    /// Leaves the metric out of the table, to keep it readable.
+    pub fn json_only(mut self) -> Metric {
+        self.table = false;
+        self
     }
 
     fn to_json(&self) -> Value {
@@ -64,6 +77,7 @@ impl Metric {
             "unit": self.unit,
             "precision": self.precision,
             "value": self.value,
+            "table": self.table,
         })
     }
 
@@ -74,6 +88,7 @@ impl Metric {
             unit: v["unit"].as_str()?.into(),
             precision: v["precision"].as_u64()? as usize,
             value: v["value"].as_f64()?,
+            table: v["table"].as_bool()?,
         })
     }
 }
@@ -400,26 +415,41 @@ fn document(opts: &Options, results: &[CaseResult]) -> Value {
     })
 }
 
-/// Parameters, then the median of each metric. Assumes all cases report the same metrics.
+/// Parameters, then the median of each table metric. A case without some metric (e.g. the
+/// producer CPU of a case without a producer) shows `-`.
 fn print_table(w: &mut impl Write, results: &[CaseResult]) -> io::Result<()> {
     let first = &results[0];
+    // a metric only some cases have goes right after the metric that precedes it in those cases
+    let mut columns: Vec<(&str, &str)> = Vec::new();
+    for r in results {
+        let mut at = 0;
+        for m in r.metrics.iter().filter(|m| m.def.table) {
+            match columns.iter().position(|(k, _)| *k == m.def.key) {
+                Some(i) => at = i + 1,
+                None => {
+                    columns.insert(at, (&m.def.key, &m.def.label));
+                    at += 1;
+                }
+            }
+        }
+    }
     let header: Vec<String> = first
         .params
         .iter()
         .map(|(k, _)| k.to_string())
-        .chain(first.metrics.iter().map(|m| m.def.label.clone()))
+        .chain(columns.iter().map(|(_, label)| label.to_string()))
         .collect();
     let rows: Vec<Vec<String>> = results
         .iter()
         .map(|r| {
+            let cell = |key: &str| match r.metrics.iter().find(|m| m.def.key == key) {
+                Some(m) => format!("{:.*}", m.def.precision, m.summary.median),
+                None => "-".into(),
+            };
             r.params
                 .iter()
                 .map(|(_, v)| v.clone())
-                .chain(
-                    r.metrics
-                        .iter()
-                        .map(|m| format!("{:.*}", m.def.precision, m.summary.median)),
-                )
+                .chain(columns.iter().map(|(k, _)| cell(k)))
                 .collect()
         })
         .collect();

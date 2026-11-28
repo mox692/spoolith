@@ -45,8 +45,10 @@
 
 #### CPU（スレッド別）
 
-- 自分で作るスレッド（`ring`, `producer`）は、そのスレッド内で開始時と終了時に `getrusage(RUSAGE_THREAD)` を取る。user / sys 時間と、voluntary / involuntary context switch が取れる。
-- crate 内部のスレッド（`ring-flush`）は外から読む。`/proc/self/task/*/comm` が `ring-flush` の tid を探し、`/proc/self/task/<tid>/schedstat` の第 1 フィールド（on-CPU 時間、ns 精度）と `stat` の utime / stime（tick 精度、user / sys の比率用）を読む。
+- すべてのスレッド（bench が作る `ring` / `producer` も、crate 内部の `ring-flush` も）を同じ方法で外から読む。`/proc/self/task/*/comm` で名前から tid を探し、`/proc/self/task/<tid>/schedstat` の第 1 フィールド（on-CPU 時間、ns 精度）と `stat` の utime / stime（tick 精度、user / sys の比率用）を読む。計測方法がスレッドごとに違うと値を比べにくいので、`getrusage(RUSAGE_THREAD)` は使わない。
+- 計測窓の開始と終了で、すべてのスレッドを同じ時点に 1 か所（ring thread）から読む。読むときにスレッドが生きている必要があるので、channel の producer は計測が終わるまで終了を待たせる。
+- 新しいスレッドは、自分で名前を付け直すまで親スレッドの名前を持つ（`ring-flush` は一瞬 `ring` になる）。名前がちょうど 1 つに定まるまで少し待ってから探す。
+- procfs の読み出しはスタック上のバッファで行い、計測窓の中で heap を確保しない（`allocs_per_append` を汚さないため）。
 - いずれも Linux 専用の API なので、ベンチ全体を Linux 専用にする（§3.4）。
 - 報告する値:
   - `cpu_util = cpu_time / wall_time`（固定レートのシナリオで意味がある）
@@ -151,8 +153,10 @@ benches/
   instructions/        # §4.2 の instruction count（iai-callgrind 系）
   common/              # 各ベンチから #[path = "../common/mod.rs"] で読み込む
     mod.rs             # Case trait、CLI、繰り返し、子プロセス起動、表 / JSON 出力
-    cpu.rs             # スレッド別 CPU（getrusage / procfs）
+    cpu.rs             # スレッド別 CPU（procfs）
     mem.rs             # RSS サンプラ、counting allocator
+    probe.rs           # 計測窓での CPU / メモリの差分と、共通の metrics
+    procfs.rs          # alloc しない procfs の読み出し
     hist.rs            # HDR histogram のまとめ
     env.rs             # マシン情報の収集
 scripts/bench/
@@ -216,7 +220,7 @@ cargo bench --bench scenarios -- \
 
 ### 3.4 対応 OS
 
-当面ベンチは **Linux 専用**にする。CPU（`RUSAGE_THREAD`、procfs）、メモリ（`/proc/self/status`）、I/O（`/proc/self/io`）の計測が Linux の API に依存し、macOS の fsync（F_FULLFSYNC）の数値は比較に使えないため（設計 §7.6）。
+当面ベンチは **Linux 専用**にする。CPU（procfs の schedstat / stat）、メモリ（`/proc/self/status`）、I/O（`/proc/self/io`）の計測が Linux の API に依存し、macOS の fsync（F_FULLFSYNC）の数値は比較に使えないため（設計 §7.6）。
 
 実装時のルール:
 
@@ -524,7 +528,7 @@ L3 の数値を信頼できるものにするための条件。`scripts/bench/ru
 括弧内は §1.1 / §2 の優先度。1〜3 で P0（CPU 使用率とメモリ使用量）が揃う。
 
 1. （P0）**ハーネスの共通化**: `benches/common` を作り、throughput に `--repeat` / `--format json` / ケースごとの子プロセス実行 / env の収集を入れる。表の出力は残す。
-2. （P0）**CPU とメモリの計測**: `cpu.rs`（getrusage、procfs）、`mem.rs`（RSS サンプラ、counting allocator）。T に `cpu_ns_per_append` と `allocs_per_append`、RSS を足す。
+2. （P0）**CPU とメモリの計測**: `cpu.rs`（procfs）、`probe.rs`、`mem.rs`（RSS サンプラ、counting allocator）。T に `cpu_ns_per_append` と `allocs_per_append`、RSS を足す。
 3. （P0）**fixed-rate シナリオ（R）と HDR histogram**: `benches/scenarios.rs`。ring thread の CPU 使用率とバッチレイテンシ。
 4. （P1）**`metrics` feature と `RingStats`**: crate に flush 統計を入れ、F を出す。write amplification（`/proc/self/io`）も。CI に `--features metrics` のビルドを足す。
 5. （P1 / P2）**memory（M）/ open（O）シナリオ**。
