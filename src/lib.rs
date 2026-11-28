@@ -1,5 +1,6 @@
 //! A ring buffer with disk persistence. See `docs/design.md` for the design.
 
+mod commit;
 mod config;
 mod core;
 mod frame;
@@ -14,6 +15,7 @@ mod ring;
 #[cfg(test)]
 mod tests;
 
+pub use commit::CommitHandle;
 pub use config::{ChecksumMode, Config, IoConfig, Preallocate, SyncMode};
 pub use core::RecoveryInfo;
 pub use reader::{Reader, ReaderKind, ReaderOptions, StartAt, Visibility};

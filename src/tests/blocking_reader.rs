@@ -18,7 +18,9 @@ fn blocking(ring: &Ring, visibility: Visibility) -> Reader {
         kind: ReaderKind::Blocking,
         visibility,
         start: StartAt::Oldest,
+        name: None,
     })
+    .unwrap()
 }
 
 /// Appends records that fill a segment each, in a task. Returns the records appended so far
@@ -121,10 +123,12 @@ fn lossy_reader_does_not_hold_the_writer() {
     runtime().block_on(async {
         let (ring, driver) = open(&cfg, &disk);
         let driver = spawn_local(driver.run());
-        let mut lossy = ring.reader(ReaderOptions {
-            start: StartAt::Oldest,
-            ..Default::default()
-        });
+        let mut lossy = ring
+            .reader(ReaderOptions {
+                start: StartAt::Oldest,
+                ..Default::default()
+            })
+            .unwrap();
         let (appended, appender) = spawn_appender(&ring, 6);
         tokio::time::timeout(Duration::from_secs(10), appender)
             .await

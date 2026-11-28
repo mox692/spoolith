@@ -6,8 +6,11 @@
 
 use std::cell::Cell;
 use std::fmt;
+use std::io;
 use std::rc::Rc;
 
+use crate::commit::{CommitHandle, encode_name};
+use crate::config::invalid;
 use crate::frame::FRAME_HDR;
 use crate::ring::{Inner, ReadError, ReadGuard, Record, Ring, Wait};
 
@@ -42,13 +45,20 @@ pub enum StartAt {
     /// The write position: only records appended from now on.
     #[default]
     Latest,
+    /// The committed position of the named reader, which survives restarts (at-least-once
+    /// delivery). `Oldest` if the name has never been used.
+    Committed,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReaderOptions {
     pub kind: ReaderKind,
     pub visibility: Visibility,
     pub start: StartAt,
+    /// Gives the reader a committed position that is persisted in the ring file
+    /// (`Reader::commit_handle`). 1 to 32 bytes without NUL; at most 64 names per ring, and one
+    /// live reader per name.
+    pub name: Option<String>,
 }
 
 /// A cursor over the records of a ring, used on the ring thread. !Send.
@@ -61,26 +71,58 @@ pub struct Reader {
     pos: Rc<Cell<u64>>,
     kind: ReaderKind,
     visibility: Visibility,
+    /// The commit slot of a named reader.
+    commit: Option<(usize, CommitHandle)>,
 }
 
 impl Ring {
-    /// Creates a reader.
-    pub fn reader(&self, opts: ReaderOptions) -> Reader {
-        let core = &self.inner.core;
+    /// Creates a reader. Fails with `InvalidInput` if the name is invalid, already used by a
+    /// live reader, or there are too many names, or `StartAt::Committed` is used without a name.
+    ///
+    /// Reading from disk is not implemented yet: a blocking reader whose committed position is
+    /// older than the memory window fails with `NotFound` (a lossy one starts with `Lagged`).
+    pub fn reader(&self, opts: ReaderOptions) -> io::Result<Reader> {
+        let inner = &self.inner;
+        let core = &inner.core;
+        let name = opts.name.as_deref().map(encode_name).transpose()?;
         let pos = match opts.start {
             StartAt::Oldest => core.mem_low(),
             StartAt::Latest => core.write_pos(),
+            StartAt::Committed => {
+                let name = name
+                    .as_ref()
+                    .ok_or_else(|| invalid("StartAt::Committed needs a reader name"))?;
+                inner
+                    .committed(name)
+                    .map_or(core.mem_low(), |c| c.min(core.write_pos()))
+            }
         };
+        if !pos.is_multiple_of(FRAME_HDR) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the committed position is not a record boundary",
+            ));
+        }
+        if opts.kind == ReaderKind::Blocking && pos < core.mem_low() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the committed position is older than the memory window",
+            ));
+        }
+        let commit = name
+            .map(|name| inner.claim_commit_slot(&name, pos))
+            .transpose()?;
         let pos = Rc::new(Cell::new(pos));
         if opts.kind == ReaderKind::Blocking {
             core.register_blocking_reader(&pos);
         }
-        Reader {
-            inner: self.inner.clone(),
+        Ok(Reader {
+            inner: inner.clone(),
             pos,
             kind: opts.kind,
             visibility: opts.visibility,
-        }
+            commit,
+        })
     }
 }
 
@@ -162,6 +204,11 @@ impl Reader {
         }
     }
 
+    /// The handle that commits this reader's position, if it has a name.
+    pub fn commit_handle(&self) -> Option<CommitHandle> {
+        self.commit.as_ref().map(|(_, h)| h.clone())
+    }
+
     /// The position of the next record to read.
     pub fn position(&self) -> u64 {
         self.pos.get()
@@ -231,6 +278,9 @@ impl fmt::Debug for Reader {
 
 impl Drop for Reader {
     fn drop(&mut self) {
+        if let Some((index, _)) = self.commit {
+            self.inner.release_commit_slot(index);
+        }
         // the writer may be stalled on this reader alone
         if self.kind == ReaderKind::Blocking && self.inner.core.reader_stall_at().is_some() {
             self.inner.release_reader_stall();
