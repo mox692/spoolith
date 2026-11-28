@@ -165,6 +165,26 @@ fn failed_sync_is_rewritten() {
     assert_eq!(ring.disk_records(), oracle);
 }
 
+/// A process restart after a failed sync sees the last flush in the page cache, although it will
+/// never reach the disk. Recovery rewrites it before trusting it
+#[test]
+fn restart_after_failed_sync_persists_last_flush() {
+    let cfg = small_config(4, 7, 2);
+    let mut ring = SimRing::create(cfg.clone());
+    let mut oracle = Vec::new();
+    append_all(&mut ring, &mut oracle, [100, 200]);
+    ring.disk.fail_next_sync();
+    assert!(ring.flush().unwrap().is_err());
+
+    let ring = ring.restart();
+    let head = ring.core.durable();
+    assert_eq!(head, ring.core.write_pos());
+    let disk = ring.disk.crash(&mut SimRng::new(0));
+    let mut ring = SimRing::open(cfg, disk).unwrap();
+    assert_eq!(ring.core.durable(), head);
+    assert_eq!(ring.disk_records(), oracle);
+}
+
 #[test]
 fn no_valid_header() {
     let cfg = small_config(4, 7, 2);

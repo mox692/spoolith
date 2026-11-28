@@ -1,10 +1,12 @@
-//! Startup recovery (section 8.3). It reads only the most recent flush range and the current
-//! segment (+ warm_segments), so the time taken does not depend on disk capacity.
+//! Startup recovery (section 8.3). It reads and rewrites only the most recent flush range, and
+//! reads the current segment (+ warm_segments), so the time taken does not depend on disk capacity.
 
 use std::io;
 
 use crate::config::{ChecksumMode, Config, invalid};
-use crate::header::{FLAG_CHECKSUM_PER_RECORD, Header, select};
+use crate::header::{
+    FLAG_CHECKSUM_PER_RECORD, FLAG_CLEAN_SHUTDOWN, HEADER_SIZE, Header, select, slot_offset,
+};
 use crate::io::{Storage, read_header_slots};
 use crate::memory::RingMemory;
 use crate::pos::Geometry;
@@ -48,6 +50,12 @@ pub(crate) unsafe fn recover<S: Storage>(
     if range_crc(storage, geo, header.prev_head, header.head)? != header.range_crc {
         lost_bytes = header.head - header.prev_head;
         head = header.prev_head;
+    }
+
+    // A failed sync before the restart may have left the last flush only in the page cache,
+    // which Linux treats as clean and never writes back. Make it durable before trusting it.
+    if lost_bytes == 0 && header.flags & FLAG_CLEAN_SHUTDOWN == 0 {
+        rewrite_last_flush(storage, geo, &header)?;
     }
 
     // 3.
@@ -97,6 +105,29 @@ fn range_crc<S: Storage>(storage: &mut S, geo: &Geometry, start: u64, end: u64) 
         cur += len as u64;
     }
     Ok(crc)
+}
+
+/// Writes `[prev_head, head)` and the header back as they are, then syncs (section 13).
+fn rewrite_last_flush<S: Storage>(
+    storage: &mut S,
+    geo: &Geometry,
+    header: &Header,
+) -> io::Result<()> {
+    let mut buf = vec![0u8; (header.head - header.prev_head).min(VERIFY_CHUNK) as usize];
+    let mut cur = header.prev_head;
+    while cur < header.head {
+        let len = (header.head - cur)
+            .min(geo.disk_room(cur))
+            .min(VERIFY_CHUNK) as usize;
+        let off = geo.disk_off(cur);
+        storage.read_at(&mut buf[..len], off)?;
+        storage.write_at(&buf[..len], off)?;
+        cur += len as u64;
+    }
+    let mut hdr = Box::new([0u8; HEADER_SIZE]);
+    header.encode_into(&mut hdr);
+    storage.write_at(&hdr[..], slot_offset(header.seq))?;
+    storage.sync()
 }
 
 fn corrupt(msg: &'static str) -> io::Error {

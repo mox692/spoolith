@@ -150,8 +150,12 @@ impl Sim {
     fn reopen(&mut self, disk: SimDisk) {
         let (acked, write) = (self.ring.core.durable(), self.ring.core.write_pos());
         let cfg = self.ring.cfg.clone();
-        // the old RingCore is dropped here
-        self.ring = SimRing::open(cfg, disk).expect("recovery failed");
+        // the old RingCore is dropped here. Recovery rewrites the last flush, so a pending injected
+        // I/O error can fail it (at most one per kind); opening again retries the rewrite
+        self.ring = SimRing::open(cfg.clone(), disk.clone())
+            .or_else(|_| SimRing::open(cfg.clone(), disk.clone()))
+            .or_else(|_| SimRing::open(cfg, disk))
+            .expect("recovery failed");
         let head = self.ring.core.durable();
         assert!(
             acked <= head && head <= write,
