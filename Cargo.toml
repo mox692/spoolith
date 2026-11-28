@@ -13,6 +13,10 @@ proptest = "1"
 tempfile = "3"
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 
+# used only by the benchmarks, which run on Linux only
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+
 [[bench]]
 name = "throughput"
 harness = false

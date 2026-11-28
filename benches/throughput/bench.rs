@@ -8,10 +8,10 @@
 //!
 //! `direct` is the cost of the ring itself; `channel` adds the cross-thread hand-off of a
 //! real application. Every case runs unthrottled for a fixed time, so a case ends up
-//! limited by whichever of append, channel or disk is slowest (`appends stalled` shows if
-//! the disk was).
+//! limited by whichever of append, channel or disk is slowest (`stalled` shows if the disk
+//! was).
 //!
-//! `cargo bench --bench throughput -- [SECONDS] [DIR]`
+//! `cargo bench --bench throughput -- [SECONDS] [DIR] [OPTIONS]` (options: `benches/common`)
 //!
 //! DIR defaults to `$TMPDIR`. Put it on the disk you care about: tmpfs measures no I/O.
 
@@ -25,6 +25,8 @@ use tokio::runtime::{Builder, LocalOptions};
 use tokio::sync::mpsc;
 use tokio::task::spawn_local;
 
+use crate::common::{self, Metric};
+
 const PAYLOADS: [usize; 4] = [16, 64, 256, 1024];
 
 #[derive(Clone, Copy)]
@@ -33,7 +35,7 @@ enum Source {
     Channel,
 }
 
-struct Case {
+pub struct Case {
     source: Source,
     payload: usize,
     sync: SyncMode,
@@ -46,6 +48,106 @@ struct Outcome {
     elapsed: Duration,
     /// Appends that found the runway full and had to wait for the disk.
     stalls: u64,
+}
+
+/// All cases, in table order.
+pub fn cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    for source in [Source::Direct, Source::Channel] {
+        // `sync = none` separates the cost of fdatasync from the rest
+        for (sync, checksum) in [
+            (SyncMode::Data, ChecksumMode::None),
+            (SyncMode::None, ChecksumMode::None),
+            (SyncMode::Data, ChecksumMode::PerRecord),
+        ] {
+            for payload in PAYLOADS {
+                cases.push(Case {
+                    source,
+                    payload,
+                    sync,
+                    checksum,
+                });
+            }
+        }
+    }
+    cases
+}
+
+impl Case {
+    fn source_name(&self) -> &'static str {
+        match self.source {
+            Source::Direct => "direct",
+            Source::Channel => "channel",
+        }
+    }
+
+    fn sync_name(&self) -> &'static str {
+        match self.sync {
+            SyncMode::None => "none",
+            SyncMode::Data => "data",
+            SyncMode::Full => "full",
+        }
+    }
+
+    fn crc_name(&self) -> &'static str {
+        match self.checksum {
+            ChecksumMode::None => "none",
+            ChecksumMode::PerRecord => "record",
+        }
+    }
+}
+
+impl common::Case for Case {
+    fn name(&self) -> String {
+        format!(
+            "throughput/{}/{}B/{}/{}",
+            self.source_name(),
+            self.payload,
+            self.sync_name(),
+            self.crc_name()
+        )
+    }
+
+    fn params(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("source", self.source_name().into()),
+            ("payload", format!("{}B", self.payload)),
+            ("sync", self.sync_name().into()),
+            ("crc", self.crc_name().into()),
+        ]
+    }
+
+    fn run(&self, dir: &Path, duration: Duration) -> io::Result<Vec<Metric>> {
+        let path = dir.join("bench.ring");
+        let out = run(self, config(&path, self.sync, self.checksum), duration)?;
+        // the file is 64 MiB; do not keep one per run until the parent cleans up
+        std::fs::remove_file(&path)?;
+        let secs = out.elapsed.as_secs_f64();
+        Ok(vec![
+            Metric::new(
+                "appends_per_sec",
+                "appends/s",
+                "1/s",
+                0,
+                out.appends as f64 / secs,
+            ),
+            Metric::new(
+                "mib_per_sec",
+                "MiB/s",
+                "MiB/s",
+                1,
+                out.bytes as f64 / secs / (1 << 20) as f64,
+            ),
+            Metric::new(
+                "ns_per_append",
+                "ns/append",
+                "ns",
+                0,
+                secs * 1e9 / out.appends as f64,
+            ),
+            Metric::new("stalls", "stalled", "count", 0, out.stalls as f64),
+        ])
+    }
 }
 
 fn config(path: &Path, sync: SyncMode, checksum: ChecksumMode) -> Config {
@@ -63,80 +165,6 @@ fn config(path: &Path, sync: SyncMode, checksum: ChecksumMode) -> Config {
     cfg.sync = sync;
     cfg.checksum = checksum;
     cfg
-}
-
-fn main() -> io::Result<()> {
-    // `cargo bench` appends `--bench`; ignore flags
-    let mut args = std::env::args().skip(1).filter(|a| !a.starts_with('-'));
-    let seconds: f64 = match args.next() {
-        Some(s) => s.parse().map_err(io::Error::other)?,
-        None => 2.0,
-    };
-    let dir = match args.next() {
-        Some(d) => tempfile::tempdir_in(d)?,
-        None => tempfile::tempdir()?,
-    };
-    let duration = Duration::from_secs_f64(seconds);
-
-    println!(
-        "{seconds}s per case, dir = {}\n\n{:<8} {:>7} {:<5} {:<6} {:>12} {:>10} {:>10} {:>9}",
-        dir.path().display(),
-        "source",
-        "payload",
-        "sync",
-        "crc",
-        "appends/s",
-        "MiB/s",
-        "ns/append",
-        "stalled"
-    );
-    for source in [Source::Direct, Source::Channel] {
-        // `sync = none` separates the cost of fdatasync (F_FULLFSYNC on macOS) from the rest
-        for (sync, checksum) in [
-            (SyncMode::Data, ChecksumMode::None),
-            (SyncMode::None, ChecksumMode::None),
-            (SyncMode::Data, ChecksumMode::PerRecord),
-        ] {
-            for payload in PAYLOADS {
-                let case = Case {
-                    source,
-                    payload,
-                    sync,
-                    checksum,
-                };
-                let path = dir.path().join("bench.ring");
-                let _ = std::fs::remove_file(&path);
-                let out = run(&case, config(&path, sync, checksum), duration)?;
-                report(&case, &out);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn report(case: &Case, out: &Outcome) {
-    let secs = out.elapsed.as_secs_f64();
-    println!(
-        "{:<8} {:>6}B {:<5} {:<6} {:>12.0} {:>10.1} {:>10.0} {:>9}",
-        match case.source {
-            Source::Direct => "direct",
-            Source::Channel => "channel",
-        },
-        case.payload,
-        match case.sync {
-            SyncMode::None => "none",
-            SyncMode::Data => "data",
-            SyncMode::Full => "full",
-        },
-        match case.checksum {
-            ChecksumMode::None => "none",
-            ChecksumMode::PerRecord => "record",
-        },
-        out.appends as f64 / secs,
-        out.bytes as f64 / secs / (1 << 20) as f64,
-        secs * 1e9 / out.appends as f64,
-        out.stalls,
-    );
 }
 
 fn run(case: &Case, cfg: Config, duration: Duration) -> io::Result<Outcome> {
