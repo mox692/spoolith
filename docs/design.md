@@ -67,7 +67,7 @@ Status: Draft / 2026-10-31 作成、2026-11-01 改訂
  └─────────────┘  ▼
  ┌──────────────── Ring thread (LocalRuntime) ──────────────────────────────────────┐
  │                                                                                 │
- │  ingest task ──append──▶ RingCore (Rc, !Send) ◀──read── reader task(s) ───┐     │
+ │  ingest task (user) ─append─▶ RingCore (Rc, !Send) ◀──read── reader task(s) ───┐     │
  │                          memory window (M·S)                              │     │
  │  flush driver ── FlushJob（範囲の貸し出し + header snapshot）               │     │
  │  reader ──────── ReadJob（cold read: window より古いデータ）                │     │
@@ -84,7 +84,7 @@ Status: Draft / 2026-10-31 作成、2026-11-01 改訂
 
 | コンポーネント | 実体 | 役割 |
 |---|---|---|
-| producer | 任意の thread / runtime | `RingSender` でレコードを送る |
+| producer | 任意の thread / runtime | user の channel でレコードを送る（channel は crate の外、§6.1） |
 | ring thread | `std::thread` + tokio の `LocalRuntime`（`Builder::new_current_thread().enable_time().build_local(..)`、worker 1 本）。current_thread runtime + `LocalSet` でもよい。runtime は user が作る | ring の状態を単独所有する。ingest、flush の指揮、reader（hot read と cold read の発行）、control を担当 |
 | I/O backend | Phase 1: flush 用の `std::thread` 1 本（`ring-flush`。`Ring::open` が起動し、ring が close したら join する）+ cold read 用の `std::thread` 数本。Linux では io_uring に差し替えられる（§12.4） | blocking I/O を ring thread の外で行う。flush と cold read は別の queue にして、cold read が詰まっても flush が待たされないようにする |
 | consumer | 任意の runtime | reader から channel 経由でデータを受け取り、CPU heavy な処理を行う |
@@ -114,7 +114,7 @@ std::thread::Builder::new().name("ring".into()).spawn(move || -> io::Result<()> 
 
 - `Ring` は `Rc` を包んだ `!Send` の handle で、clone して複数の local task（ingest、reader、監視など）で共有できる。最後の handle が drop されると、`shutdown` と同じ手順で close する。
 - `RingDriver` は tokio-postgres の `Connection` と同じ考え方の future で、ライブラリ自身は task を spawn しない。どの runtime（`LocalRuntime` か `LocalSet`）で動かすかは user が決める。driver が poll されないと flush が起きないので、close 前に drop されたら ring を `Failed` にする（§13）。
-- 入力 channel と ingest loop は、現時点では user 側のコードで、`Ring::append` を呼ぶ。§6.1–6.2 の `Msg` / barrier をデータ channel に流す方式をライブラリで提供するかは未定。
+- 入力 channel と ingest loop は user 側のコードで、`Ring::append` を呼ぶ（§6.1）。crate は channel を持たない。
 - 動く例: `examples/local_runtime.rs`（CAN 風のフレームを producer thread から送る）、`tests/local_runtime.rs`。
 
 ---
@@ -305,51 +305,44 @@ struct Header {
 
 ## 6. 書き込みパス (ingest)
 
-### 6.1 入力 channel
+### 6.1 ingest は user が書く
 
-- `tokio::sync::mpsc::channel::<Msg>(capacity)` を bounded で使う。tokio の mpsc は lock-free（block linked list + AtomicWaker）。sync thread からは `blocking_send` で送れる。
-- ring への memcpy 1 回は、channel を経由する以上避けられない最小コスト。それ以外のコピーはしない。
+入力 channel と ingest loop は crate の責務にしない。user が ring thread 上の local task として書き、`Ring::append` / `Ring::flush` を呼ぶ（例: `examples/local_runtime.rs`）。
 
-```rust
-pub enum Msg {
-    One(Bytes),
-    /// 小さいレコードを大量に送るなら、producer 側で 1 つのバッファに詰めて送る。
-    /// alloc と channel 操作が償却される
-    Batch { buf: Vec<u8>, ends: Vec<u32> },
-    /// flush barrier。データと同じ channel を通すことで、同じ producer が先に送ったレコードとの順序が保証される
-    Barrier(oneshot::Sender<io::Result<u64>>),
-}
-```
+- **理由**: channel の種類（tokio mpsc、crossbeam、socket から直接など）、メッセージの型、バッチの単位、backpressure の方式（待つ / 捨てる）は用途で変わる。crate がこれらを決めると、user の型を一度 crate の型に詰め替えることになる。`append` / `flush` を境界にしておけば、crate の API は小さいままで済む。
+- **コピー**: ring への memcpy 1 回は、channel を経由する以上避けられない最小コスト。crate はそれ以外のコピーをしない。
+- **backpressure**: runway が一杯（`Stall::Durability`）のとき、`append` は flush を急がせてから完了を待つ。その間 ingest loop が止まるので、bounded channel が詰まって producer が待つ。捨てたい場合は `try_append` の `Full` を見て user が捨てる。
 
-> flush barrier を control channel に流すと、データ channel との間で順序が保証されない。「送ってから `flush()`」が正しく動くように、barrier は **データ channel に流す**。
-
-- 必要に応じて、producer → ring で送った `Vec` を return channel で返却して再利用する（producer 側で alloc し ring thread で free するという cross-thread free を避ける）。
-
-### 6.2 ingest loop
+典型的な形:
 
 ```rust
-async fn ingest_loop(core: Rc<RingCore>, mut rx: mpsc::Receiver<Msg>) {
-    let mut batch = Vec::with_capacity(core.cfg.ingest_batch);
-    while rx.recv_many(&mut batch, core.cfg.ingest_batch).await > 0 {
-        for msg in batch.drain(..) {
-            for rec in msg.records() {
-                loop {
-                    match core.try_append(rec) {
-                        Ok(_pos) => break,
-                        // wait_stall は先に after_batch() を呼ぶ（reader の wake や flush の kick）。
-                        // そうしないと blocking reader が永久に進まず deadlock する
-                        Err(stall) => core.wait_stall(stall).await,
-                    }
-                }
-            }
-            if let Msg::Barrier(tx) = msg { core.add_flush_waiter(core.write(), tx) }
-        }
-        // write の atomic mirror の公開、待機中 reader の wake、flush 閾値の判定はバッチごとに 1 回だけ行う
-        core.after_batch();
+let mut batch = Vec::with_capacity(256);
+while rx.recv_many(&mut batch, 256).await > 0 {   // recv_many で channel 操作と wake を償却する
+    for msg in batch.drain(..) {
+        ring.append(&msg).await?;                 // runway が一杯のときだけ待つ
     }
-    // すべての producer が drop した → shutdown シーケンスへ
+}
+ring.shutdown().await?;                           // すべての producer が drop した → close
+```
+
+### 6.2 flush barrier の順序
+
+`Ring::flush()` は **呼んだ時点の `write`** を対象にする（§7.1）。producer が「送ってから flush」したい場合、producer thread から別経路で `flush` を頼むと、channel にまだ残っているレコードより先に barrier の位置が決まってしまう。
+
+順序が必要なら、user が barrier をデータと同じ channel に流し、ingest loop の中で `flush` を呼ぶ:
+
+```rust
+enum Msg { Data(Vec<u8>), Barrier(oneshot::Sender<io::Result<u64>>) }
+
+match msg {
+    Msg::Data(buf) => { ring.append(&buf).await?; }
+    // 先に送られたレコードはすべて append 済み。待つのは別 task に任せ、ingest は止めない
+    Msg::Barrier(tx) => { let f = ring.flush(); spawn_local(async move { let _ = tx.send(f.await); }); }
 }
 ```
+
+- 必要に応じて、producer → ring で送った `Vec` を return channel で返却して再利用する（producer 側で alloc し ring thread で free するという cross-thread free を避ける）。これも user 側の工夫。
+- **reader の wake**: ingest が crate の外にあるので、待機中の reader を起こすのは crate 側（`append` か driver）の責務になる。per-record の wake は高いので、wake は「待っている reader がいるときだけ」「driver の 1 回の poll にまとめて」行う（Step 4 で決める）。
 
 ### 6.3 fast path / slow path
 
@@ -389,8 +382,8 @@ fn try_append(&self, payload: &[u8]) -> Result<u64, Stall> {
 | `Lease(slot)` | 他 thread で `SharedSlice` が drop されること | `AtomicWaker`。`fetch_sub` で 1 → 0 になったら wake する（writer は waker を登録した **後に** lease 数をもう一度確認し、wake の取りこぼしを防ぐ） |
 | `Reader` | blocking reader が前進すること（ディスクを一周分遅れたときだけ起きる） | reader が pos を更新したときに local waker を wake する |
 
-Stall している間は ingest が止まるので channel が詰まり、producer は `send().await` で待つことになる。これが自然な backpressure になる。
-（option: `OnFull::DropNewest` を選ぶと、Stall 時に新着レコードを捨ててカウンタだけ増やす。古いデータを捨てて逃げることはメモリ安全性の制約上できない。）
+Stall している間は user の ingest loop が止まるので channel が詰まり、producer は `send().await` で待つことになる。これが自然な backpressure になる。
+（新着レコードを捨てたい場合は、user が `try_append` の `Full` を見て捨てる。古いデータを捨てて逃げることはメモリ安全性の制約上できない。）
 
 ---
 
@@ -489,7 +482,7 @@ fn flush_thread(storage: impl Storage, mem: Arc<RingMemory>, rx: std::sync::mpsc
 - I/O は job 単位の `IoBackend` trait の裏に隠す（FlushJob / ReadJob を受け取り、完了を通知する）。実装は次の 3 つ:
   - `ThreadBackend`: pwrite / pread / fdatasync。全 OS で動く
   - `UringBackend`: Linux のみ（§12.4）
-  - `SimBackend`: テスト用で、クラッシュと遅延を注入できる
+  - `SimBackend`: テスト用で、クラッシュと遅延を注入できる（未実装。現状は Storage 層の `SimStorage` でクラッシュと I/O エラーだけを注入している）
 - pwrite / pread / fdatasync / fcntl / sync_file_range には `rustix` を使う。O_DIRECT のときの整列と bounce buffer の扱いは §12.3。
 
 ### 7.4 なぜ Mutex が要らないか
@@ -964,7 +957,7 @@ fsync            (IORING_OP_FSYNC + IORING_FSYNC_DATASYNC)
   - DEFER_TASKRUN では、eventfd で起きた時点ではまだ CQE が CQ に載っていない。`io_uring_enter(GETEVENTS)` で遅延された完了処理を走らせてから、CQ を読む。
   - submit は `io_uring_enter(to_submit, min_complete = 0)` で行い、完了を待たない。O_DIRECT の write は、まず block せずに投入を試み、block しそうなら kernel 内の io-wq worker に回される。ring thread が I/O の完了を待って止まることはない。
   - `range_crc` の計算が ring thread に移る。選択肢は 2 つ。
-    - ingest の `after_batch` で、memcpy した直後（cache に乗っている）のデータに crc32c をインクリメンタルに掛ける。ハードウェア命令で十分速いが、ingest のスループットにはいくらか効く（要計測）。
+    - append の直後に、memcpy した直後（cache に乗っている）のデータに crc32c をインクリメンタルに掛ける。ハードウェア命令で十分速いが、ingest のスループットにはいくらか効く（要計測）。
     - `Dsync` (b) を使い、`range_crc` 自体を不要にする。
   - SQPOLL（`IORING_SETUP_SQPOLL`）を使うと submit の syscall も消えるが、kernel thread が CPU を 1 つ使い続ける。プロファイルで syscall が目立つときだけ使う。
 
@@ -1028,7 +1021,7 @@ crate 側の計測:
 
 - **flush の I/O エラー**: 完了通知が `Err` なら `durable` を進めない。データはメモリに残っていて上書きされないので（I2）、`flush_interval` 後にリトライする（その間は barrier や Stall でも急がない）。連続して `max_flush_retries` 回を超えて失敗したら `Failed` 状態にする。
   - `Failed` では append が `AppendError::Failed` を返し、`flush` / `shutdown` / `RingDriver::run` は原因のエラーを返す。hot read はそのまま使える。
-  - （未実装）Linux は fsync に失敗した後、dirty page を clean として扱うことがある。そのため、同じ fd で fsync を再試行して成功しても信用しない。ファイルを開き直して `[durable, write)` を書き直し、それから sync する。O_DIRECT なら page cache を介さないので、書き直しの元はもともと ring メモリになる。
+  - Linux は fsync に失敗した後、dirty page を clean として扱うことがある。そのため、同じ fd で fsync を再試行して成功しても信用しない。ファイルを開き直して `[durable, write)` を書き直し、それから sync する（実装済み: 失敗後の次の job の前に `Storage::reopen`。開き直しを通るテストは未）。O_DIRECT なら page cache を介さないので、書き直しの元はもともと ring メモリになる。
 - **cold read の I/O エラー**: その reader に `Err(ReadError::Io)` を返す（何回かリトライした後）。writer と他の reader には影響しない。reader 側で、リトライするか、seek して飛ばすかを決める。
 - **ディスクフル**: ファイルを事前に確保しているので、運用中は発生しない。
 - **シャットダウン**: `Ring::shutdown()` が呼ばれるか、すべての `Ring` handle が drop されたら、次の順に進める（入力 channel は user のものなので、channel の close を見て `shutdown` を呼ぶのは user 側）。`shutdown()` の future は 4 が終わったら resolve する。
@@ -1063,8 +1056,6 @@ pub struct Config {
     pub cold_readahead: u32,          // reader ごとの先読み数。例 4
     pub cold_max_inflight: u32,       // 全体の cold read の同時 in-flight 数。例 16
     pub warm_segments: u32,           // 起動時にメモリへ読み込む直前のセグメント数。例 0
-    pub ingest_batch: usize,          // recv_many の上限。例 256
-    pub channel_capacity: usize,
     pub max_readers: usize,           // ヘッダに保存する reader の最大数
 }
 
@@ -1136,7 +1127,8 @@ src/
     mod.rs        Storage / IoBackend trait、FlushJob                               [済]
     thread.rs     FileStorage, ThreadBackend（専用 I/O thread）                     [済]
     prealloc.rs   事前確保（ZeroFill / Fallocate）                                  [済]
-    sim.rs        SimDisk / SimBackend（クラッシュシミュレーション用）               [済]
+    sim.rs        SimDisk / SimStorage（Storage 層でクラッシュと I/O エラーを注入）  [済]
+    (SimBackend)  IoBackend としてのシミュレーション（遅延の注入、§7.3）            [未]
   reader.rs       reader の状態、Lossy / Blocking、remote pump、commit              [未]
   cold.rs         cold read（ディスクからの読み出し）                               [未]
   shared.rs       SharedSlice（zero-copy の受け渡し、lease の寿命管理）             [未]
@@ -1144,16 +1136,16 @@ src/
   io/uring.rs     io_uring backend                                                  [未]
 ```
 
-テストは `src/tests/`（`core_basic` / `ring` / `file_backend` / `crash_sim`）と `tests/local_runtime.rs`、例は `examples/local_runtime.rs`。
+テストは `src/tests/`（`core_basic` / `ring` / `file_backend` / `crash_sim`）と `tests/local_runtime.rs`、例は `examples/local_runtime.rs`、ベンチは `benches/throughput.rs`。
 `[済]` は実装済み、`[一部]` は一部のみ、`[未]` は未着手。
 
 ### 16.2 実装計画と進捗
 
 | 区切り | Step | 内容 | 状態 |
 |---|---|---|---|
-| M1 | 1 | コア: 位置演算、frame、メモリ、ヘッダ、config、`RingCore`（append / flush の準備と完了 / hot read） | 完了 |
-| M1 | 2 | ThreadBackend での flush、ヘッダ書き込み、クラッシュからの復旧、SimBackend によるクラッシュシミュレーション | 完了 |
-| M2 | 3 | tokio への組み込み: ingest、barrier（`flush`）、`shutdown`、`RingDriver` | 一部（下記） |
+| M1 | 1 | コア: 位置演算、frame、メモリ、ヘッダ、config、`RingCore`（append / flush の準備と完了 / hot read）、per-record CRC | 完了 |
+| M1 | 2 | ThreadBackend での flush、ヘッダ書き込み、クラッシュからの復旧（`warm_segments`、R を増やしたときの header-only flush を含む）、SimDisk によるクラッシュシミュレーション | 完了 |
+| M2 | 3 | tokio への組み込み: `append`、barrier（`flush`）、`shutdown`、`RingDriver`。ingest は user 側（§6.1） | 完了 |
 | M2 | 4 | reader（Lossy / Blocking）、remote pump、commit の永続化 | 未着手 |
 | M3 | 5 | cold read | 未着手 |
 | M3 | 6 | SharedSlice（zero-copy の受け渡し） | 未着手 |
@@ -1168,12 +1160,13 @@ src/
 - [x] driver による定期 flush（`flush_interval` / `flush_threshold`）、flush の再試行（`max_flush_retries`）と失敗時の Failed 状態
 - [x] `read_hot`（貸し出し方式）と、読んでいる間の append の保留
 - [x] example / 結合テスト（`examples/local_runtime.rs`, `tests/local_runtime.rs`）
-- [ ] 入力 channel を `Ring` 側で受ける ingest task（現状は利用者が channel から `append` を呼ぶ）
-- [ ] 複数 reader の登録（Step 4 と合わせて）
+- ~~入力 channel を `Ring` 側で受ける ingest task~~ → crate の責務にしない（§6.1）
 
 #### Step 4 の内訳
 
-- [ ] reader の状態と登録 / 解除（ヘッダの `ReaderSlot` の形式だけは実装済み）
+- [ ] reader の状態と登録 / 解除（ヘッダの `ReaderSlot` は読み込んで書き戻すだけ。更新はしない）
+- [ ] 待機中の reader の wake（ingest が crate の外にあるので、`append` か driver で行う。§6.2）
+- [ ] 位置の atomic mirror（他 thread からの観測用、§7.4 の 3）
 - [ ] Lossy reader（`Lagged`）
 - [ ] Blocking reader（メモリ window の位置で writer を止める）
 - [ ] remote reader（pump パターン）
@@ -1181,8 +1174,8 @@ src/
 
 #### 区切りの意味
 
-- **M1**（完了）: 同期 API だけのコア。append、flush（ThreadBackend）、ヘッダ、クラッシュからの復旧まで。tokio は使わない。
-- **M2**: tokio に組み込み、ライブラリとして使える形にする。ingest、barrier、reader（Lossy / Blocking）、remote pump、commit の永続化まで。cold read がまだ無いので、メモリ window より遅れた reader は暫定的に次の扱いになる。
+- **M1**（完了）: 同期 API だけのコア。append、flush（ThreadBackend）、ヘッダ、クラッシュからの復旧まで。`RingCore` は tokio を使わない（flush の完了通知だけ `tokio::sync::oneshot`）。
+- **M2**: tokio に組み込み、ライブラリとして使える形にする。append / barrier（ingest は user 側）、reader（Lossy / Blocking）、remote pump、commit の永続化まで。cold read がまだ無いので、メモリ window より遅れた reader は暫定的に次の扱いになる。
   - Lossy reader は `Lagged` を受け取る。
   - Blocking reader は、メモリ window の位置で writer を止める。
   - ディスク容量がメモリに乗る範囲の用途なら、この段階でも実用になる。
@@ -1191,7 +1184,7 @@ src/
 
 #### この区切りにした理由
 
-- M1 で区切る: いちばん壊れやすいのはクラッシュ一貫性。async と切り離しておけば、SimBackend を使ったクラッシュシミュレーションを決定的に回して固められる。
+- M1 で区切る: いちばん壊れやすいのはクラッシュ一貫性。async と切り離しておけば、SimDisk を使ったクラッシュシミュレーションを決定的に回して固められる。
 - M2 で区切る: ここで end-to-end に使えるようになる。
 - M3 で区切る: cold read と SharedSlice は、どちらも「読み出し用バッファと lease の寿命管理」の話で、テスト（cold read 競合テストと loom）も近いので、まとめた方が楽。
 
