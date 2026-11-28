@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 
 use tokio::sync::oneshot;
 
-use super::{FlushDone, FlushJob, IoBackend, Storage, prealloc, run_flush};
+use super::{FlushDone, FlushJob, Flusher, IoBackend, Storage, prealloc};
 use crate::config::{ChecksumMode, Config, SyncMode};
 use crate::header::{FLAG_CHECKSUM_PER_RECORD, HEADER_SIZE, Header, new_instance_id, slot_offset};
 use crate::memory::RingMemory;
@@ -152,13 +152,9 @@ impl Drop for ThreadBackend {
     }
 }
 
-fn flush_thread<S: Storage>(mut storage: S, mem: Arc<RingMemory>, rx: mpsc::Receiver<Request>) {
-    let mut hdr_buf = Box::new([0u8; HEADER_SIZE]); // reused
-    let mut failed = false;
+fn flush_thread<S: Storage>(storage: S, mem: Arc<RingMemory>, rx: mpsc::Receiver<Request>) {
+    let mut flusher = Flusher::new(storage);
     while let Ok((job, done)) = rx.recv() {
-        let res = if failed { storage.reopen() } else { Ok(()) }
-            .and_then(|()| run_flush(&mut storage, &mem, job, &mut hdr_buf));
-        failed = res.is_err();
-        let _ = done.send(res);
+        let _ = done.send(flusher.flush(&mem, job));
     }
 }

@@ -23,6 +23,8 @@ enum Op {
     Flush,
     /// Make the next write / sync fail once
     FailNext,
+    /// Make the next sync fail once, dropping the writes it was to persist
+    FailNextSync,
     /// Process restart (not-yet-synced writes survive)
     Restart,
     /// Power loss
@@ -36,6 +38,7 @@ fn op() -> impl Strategy<Value = Op> {
         12 => payload_len().prop_map(Op::Append),
         4 => Just(Op::Flush),
         1 => Just(Op::FailNext),
+        1 => Just(Op::FailNextSync),
         1 => Just(Op::Restart),
         1 => Just(Op::Crash),
         1 => (0u64..6).prop_map(Op::CrashDuringFlush),
@@ -86,6 +89,7 @@ impl Sim {
             Op::Append(len) => self.append(len),
             Op::Flush => self.flush(),
             Op::FailNext => self.ring.disk.fail_next(),
+            Op::FailNextSync => self.ring.disk.fail_next_sync(),
             Op::Restart => {
                 let disk = self.ring.disk.clone();
                 self.reopen(disk);

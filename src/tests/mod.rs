@@ -10,9 +10,9 @@ use std::io;
 use crate::config::{ChecksumMode, Config};
 use crate::core::{AppendError, HotRead, RingCore};
 use crate::frame::{Frame, decode, frame_len, record_crc};
-use crate::header::{FLAG_CHECKSUM_PER_RECORD, HEADER_SIZE, HeaderBuf};
+use crate::header::FLAG_CHECKSUM_PER_RECORD;
 use crate::io::sim::{SimDisk, SimStorage};
-use crate::io::{Storage, run_flush};
+use crate::io::{Flusher, Storage};
 use crate::pos::Geometry;
 
 pub(crate) const S: u32 = 4096;
@@ -109,14 +109,14 @@ pub(crate) fn summary(records: &Records) -> Vec<(u64, usize, u32)> {
         .collect()
 }
 
-/// A ring on a SimDisk. Flushes run synchronously on the caller's thread
+/// A ring on a SimDisk. Flushes run synchronously on the caller's thread, through the same
+/// `Flusher` as the I/O thread
 pub(crate) struct SimRing {
     pub cfg: Config,
     pub geo: Geometry,
     pub disk: SimDisk,
-    pub storage: SimStorage,
+    pub flusher: Flusher<SimStorage>,
     pub core: RingCore,
-    hdr_buf: Box<HeaderBuf>,
 }
 
 impl SimRing {
@@ -138,9 +138,8 @@ impl SimRing {
             cfg,
             geo,
             disk,
-            storage,
+            flusher: Flusher::new(storage),
             core,
-            hdr_buf: Box::new([0; HEADER_SIZE]),
         })
     }
 
@@ -160,12 +159,7 @@ impl SimRing {
     /// Runs one flush. Returns None if there is nothing to write
     pub fn flush(&mut self) -> Option<io::Result<u64>> {
         let job = self.core.prepare_flush()?;
-        let res = run_flush(
-            &mut self.storage,
-            self.core.memory(),
-            job,
-            &mut self.hdr_buf,
-        );
+        let res = self.flusher.flush(self.core.memory(), job);
         let res = self.core.complete_flush(res);
         self.core.check_invariants();
         Some(res)
@@ -199,6 +193,12 @@ impl SimRing {
     /// The records in `[tail, head)` pointed to by the on-disk header
     pub fn disk_records(&mut self) -> Records {
         let (from, to) = (self.core.disk_tail(), self.core.durable());
-        scan_disk(&mut self.storage, &self.geo, self.cfg.checksum, from, to)
+        scan_disk(
+            &mut self.flusher.storage,
+            &self.geo,
+            self.cfg.checksum,
+            from,
+            to,
+        )
     }
 }

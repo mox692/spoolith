@@ -5,7 +5,7 @@ use std::io;
 use super::{MAX_PAYLOAD, Records, S, SimRing, payload, records_in, scan_hot, small_config};
 use crate::config::ChecksumMode;
 use crate::core::{AppendError, HotRead, Stall};
-use crate::io::sim::SimDisk;
+use crate::io::sim::{SimDisk, SimRng};
 use crate::pos::Geometry;
 
 const SEG: u64 = S as u64;
@@ -103,8 +103,7 @@ fn stalls_on_runway() {
         ring.core.try_append(&[1]),
         Err(AppendError::Stall(Stall::Durability))
     );
-    let mut buf = Box::new([0u8; crate::header::HEADER_SIZE]);
-    let res = crate::io::run_flush(&mut ring.storage, ring.core.memory(), job, &mut buf);
+    let res = ring.flusher.flush(ring.core.memory(), job);
     assert_eq!(ring.core.complete_flush(res).unwrap(), 2 * SEG);
     assert!(!ring.core.flush_in_flight());
     ring.core.try_append(&[1]).unwrap();
@@ -140,6 +139,29 @@ fn failed_flush_is_retried() {
     append_all(&mut ring, &mut oracle, [300]);
     assert_eq!(ring.flush().unwrap().unwrap(), ring.core.write_pos());
     assert_eq!(ring.core.flush_failures(), 0);
+    assert_eq!(ring.disk_records(), oracle);
+}
+
+/// After a failed sync the unsynced writes are gone (Linux marks the pages clean). The retry
+/// reopens and rewrites `[durable, write)`, so it survives a power loss (section 13)
+#[test]
+fn failed_sync_is_rewritten() {
+    let cfg = small_config(4, 7, 2);
+    let mut ring = SimRing::create(cfg.clone());
+    let mut oracle = Vec::new();
+    append_all(&mut ring, &mut oracle, [100, 200]);
+    ring.flush_all();
+    append_all(&mut ring, &mut oracle, [300, 400]);
+    let acked = ring.core.durable();
+    ring.disk.fail_next_sync();
+    assert!(ring.flush().unwrap().is_err());
+    assert_eq!(ring.core.durable(), acked);
+    append_all(&mut ring, &mut oracle, [500]);
+    ring.flush_all();
+
+    let disk = ring.disk.crash(&mut SimRng::new(0));
+    let mut ring = SimRing::open(cfg, disk).unwrap();
+    assert_eq!(ring.core.durable(), ring.core.write_pos());
     assert_eq!(ring.disk_records(), oracle);
 }
 
@@ -184,7 +206,8 @@ fn falls_back_on_range_crc_mismatch() {
 
     // flush 2's header arrived, but its data did not
     let geo = ring.geo;
-    crate::io::Storage::write_at(&mut ring.storage, &[0xff; 16], geo.disk_off(h1 + 8)).unwrap();
+    crate::io::Storage::write_at(&mut ring.flusher.storage, &[0xff; 16], geo.disk_off(h1 + 8))
+        .unwrap();
     let mut ring = ring.restart();
     assert_eq!(ring.core.durable(), h1);
     assert_eq!(ring.core.recovery_info().lost_bytes, h2 - h1);
@@ -221,8 +244,7 @@ fn runway_increase_writes_header_first() {
         ),
         (head, head, 3)
     );
-    let mut buf = Box::new([0u8; crate::header::HEADER_SIZE]);
-    let res = crate::io::run_flush(&mut ring.storage, ring.core.memory(), job, &mut buf);
+    let res = ring.flusher.flush(ring.core.memory(), job);
     ring.core.complete_flush(res).unwrap();
 
     let job = ring.core.prepare_flush().unwrap();

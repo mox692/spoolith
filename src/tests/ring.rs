@@ -10,7 +10,7 @@ use tokio::task::spawn_local;
 use super::{MAX_PAYLOAD, Records, S, SimRing, payload, records_in, small_config};
 use crate::config::{ChecksumMode, Config};
 use crate::header::FLAG_CHECKSUM_PER_RECORD;
-use crate::io::sim::SimDisk;
+use crate::io::sim::{SimDisk, SimRng};
 use crate::ring::{AppendError, ReadError, Ring, RingDriver};
 
 const SEG: u64 = S as u64;
@@ -299,6 +299,27 @@ fn retries_failed_flush() {
         oracle
     });
     check_disk(&cfg, &disk, &oracle);
+}
+
+/// The I/O thread reopens after a failed sync, and the retry rewrites the lost writes
+#[test]
+fn retries_failed_sync() {
+    let mut cfg = config(4, 11, 2);
+    cfg.flush_interval = Duration::from_millis(2);
+    let disk = new_disk(&cfg);
+    let oracle = runtime().block_on(async {
+        let (ring, driver) = open(&cfg, &disk);
+        let driver = spawn_local(driver.run());
+        let p = payload(0, 1000);
+        let oracle = vec![(ring.append(&p).await.unwrap(), p)];
+        disk.fail_next_sync();
+        assert_eq!(ring.flush().await.unwrap(), 1008);
+        ring.shutdown().await.unwrap();
+        driver.await.unwrap().unwrap();
+        oracle
+    });
+    let ring = check_disk(&cfg, &disk.crash(&mut SimRng::new(0)), &oracle);
+    assert!(ring.core.recovery_info().clean_shutdown);
 }
 
 #[test]
