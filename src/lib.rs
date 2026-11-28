@@ -16,5 +16,5 @@ mod tests;
 
 pub use config::{ChecksumMode, Config, IoConfig, Preallocate, SyncMode};
 pub use core::RecoveryInfo;
-pub use reader::{Reader, ReaderOptions, StartAt, Visibility};
+pub use reader::{Reader, ReaderKind, ReaderOptions, StartAt, Visibility};
 pub use ring::{AppendError, ReadError, Record, Ring, RingDriver};
