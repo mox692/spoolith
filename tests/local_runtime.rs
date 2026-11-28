@@ -34,6 +34,16 @@ fn config(path: &Path) -> Config {
         Preallocate::Fallocate
     };
     cfg.warm_segments = 15;
+    if cfg!(miri) {
+        // Miri is slow: a 32 KiB disk, still wrapped within a few thousand messages
+        cfg.segment_size = 4096;
+        cfg.memory_segments = 4;
+        cfg.runway_segments = 2;
+        cfg.disk_segments = 8;
+        cfg.warm_segments = 3;
+        cfg.max_flush_bytes = 8192;
+        cfg.flush_threshold = 4096;
+    }
     cfg
 }
 
@@ -155,8 +165,8 @@ fn reopen_and_read(cfg: Config) -> (Ring, Vec<(u64, u64)>) {
 fn producer_ring_and_io_threads() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&dir.path().join("ring"));
-    // ~200 KiB: does not wrap the disk
-    const N: u64 = 5_000;
+    // ~200 KiB: does not wrap the disk (a few KiB under Miri)
+    const N: u64 = if cfg!(miri) { 80 } else { 5_000 };
     let run = run_in_ring_thread(cfg.clone(), 0, N);
     assert!(!run.clean_at_open);
     assert_eq!(run.first_pos, 0);
@@ -187,9 +197,9 @@ fn producer_ring_and_io_threads() {
 fn wraps_the_disk() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&dir.path().join("ring"));
-    // ~12 MiB through a 4 MiB disk
-    const N: u64 = 300_000;
-    let run = run_in_ring_thread(cfg.clone(), 0, N);
+    let (n, min_records) = if cfg!(miri) { (1_500, 40) } else { (300_000, 10_000) };
+    // ~12 MiB through a 4 MiB disk (~4 laps of the 32 KiB disk under Miri)
+    let run = run_in_ring_thread(cfg.clone(), 0, n);
 
     let (ring, records) = reopen_and_read(cfg);
     let info = ring.recovery_info();
@@ -204,9 +214,9 @@ fn wraps_the_disk() {
         })
     );
     // the newest 15 segments + the head segment, contiguous up to the last message
-    assert!(records.len() > 10_000);
+    assert!(records.len() > min_records);
     let ids: Vec<u64> = records.iter().map(|r| r.1).collect();
     let first = ids[0];
-    assert_eq!(ids, (first..N).collect::<Vec<_>>());
+    assert_eq!(ids, (first..n).collect::<Vec<_>>());
     assert_eq!(records.last().unwrap().0, run.last_pos);
 }
