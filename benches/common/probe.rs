@@ -112,6 +112,26 @@ impl ProbeResult {
                 )
                 .json_only(),
             );
+            out.push(
+                Metric::new(
+                    &format!("{key}_vcsw_per_sec"),
+                    &format!("{name} vcsw/s"),
+                    "1/s",
+                    0,
+                    usage.voluntary as f64 / wall,
+                )
+                .json_only(),
+            );
+            out.push(
+                Metric::new(
+                    &format!("{key}_ivcsw_per_sec"),
+                    &format!("{name} ivcsw/s"),
+                    "1/s",
+                    0,
+                    usage.involuntary as f64 / wall,
+                )
+                .json_only(),
+            );
         }
         if let Some((name, usage)) = self.threads.first() {
             out.push(Metric::new(

@@ -62,7 +62,8 @@
 
 #### レイテンシ
 
-- 1 append は数 ns〜数十 ns なので、1 件ごとに `Instant::now()` を呼ぶと計測自体が支配的になる。**256 件のバッチ単位**で時間を取り、HDR histogram（dev-dependency に `hdrhistogram`）に入れる。バッチ内に slow path（セグメント境界、stall）があればその分が裾に出る。
+- 1 append は数 ns〜数十 ns なので、1 件ごとに `Instant::now()` を呼ぶと計測自体が支配的になる。**バッチ単位**で時間を取り、HDR histogram（dev-dependency に `hdrhistogram`）に入れる。バッチ内に slow path（セグメント境界、stall）があればその分が裾に出る。fixed-rate（R）では、`recv_many` で受け取った 1 バッチを append し終えるまでの時間（`batch`）を取る。
+- **ingest latency**（R の `lat`）: producer が frame に送信時刻を埋め込み、ring thread はバッチの中で最も古い frame について「送信から append 完了まで」を取る。channel で待った時間も含むので、アプリから見た遅延に近い。時刻の取得はバッチごとに 1 回だけ。
 - stall の待ち時間（`try_append` が失敗してから `append().await` が返るまで）は別の histogram にする。
 - append → durable: Step 4b（`Visibility::Durable` の reader が flush 完了で起きる）が入ったら、「サンプリングした append の時刻」と「その位置を Durable reader が観測した時刻」の差で取る。それまでは flush レイテンシ + `flush_interval` で近似する。
 
@@ -121,7 +122,7 @@ impl Ring { pub fn stats(&self) -> RingStats }
 | 優先度 | ID | シナリオ | 主な指標 | 頻度 |
 |---|---|---|---|---|
 | P0 | T | **throughput**（既存を拡張）。スロットリング無し | appends/s、MiB/s、cpu_ns_per_append、RSS、stalls | 全層 |
-| P0 | R | **fixed-rate**。CAN 想定の 21 B を 10k / 100k / 1M rec/s で流す（producer がトークンバケットで送る）。`flush_interval` は 10 ms / 1 s の 2 通り | **ring / flush / producer の CPU 使用率**、RSS、append バッチのレイテンシ p50 / p99 / p99.9 / max、context switch | 固定マシン |
+| P0 | R | **fixed-rate**。CAN 想定の 21 B を 10k / 100k / 1M rec/s で流す（producer は 100 µs ごとに、その時点までに送るべき分を送る）。`flush_interval` は 10 ms / 1 s の 2 通り。producer は ring が開いて計測が始まってから送り始める（open 中に channel に溜まった分が遅延に乗らないように） | **ring / flush / producer の CPU 使用率**、RSS、append バッチのレイテンシと ingest latency の p50 / p99 / p99.9 / max、stall の待ち時間、context switch | 固定マシン |
 | P1 | M | **memory**。M·S を 16 MiB / 256 MiB / 1 GiB、D を M の 4 倍 / 64 倍で開き、R の 100k rec/s を流す | RSS 定常値と HWM（M·S との差分）、D に依存しないこと、heap live bytes、allocs_per_append | 固定マシン |
 | P1 | F | **flush profile**。T と R の中で `RingStats` を集計したもの（`metrics` feature） | flush サイズ分布、flush レイテンシ分布、flush/s | 固定マシン |
 | P1 | I | **instruction count**（§4.2）。I/O 無し・単一スレッドの区間 | 命令数、推定サイクル | PR |
@@ -150,6 +151,7 @@ benches/
   throughput/          # T。main.rs は OS の切り替え（§3.4）だけで、本体は bench.rs
     main.rs  bench.rs
   scenarios/           # R / M / O / D / S（harness = false、throughput と同じ構成）
+    main.rs  fixed_rate.rs
   instructions/        # §4.2 の instruction count（iai-callgrind 系）
   common/              # 各ベンチから #[path = "../common/mod.rs"] で読み込む
     mod.rs             # Case trait、CLI、繰り返し、子プロセス起動、表 / JSON 出力
@@ -158,6 +160,7 @@ benches/
     probe.rs           # 計測窓での CPU / メモリの差分と、共通の metrics
     procfs.rs          # alloc しない procfs の読み出し
     hist.rs            # HDR histogram のまとめ
+    ring.rs            # ベンチ共通の ring の設定と、LocalRuntime 上での起動
     env.rs             # マシン情報の収集
 scripts/bench/
   run.sh               # 固定マシン用: 環境チェック → 実行 → JSON 生成

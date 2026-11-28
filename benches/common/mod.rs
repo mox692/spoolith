@@ -13,9 +13,11 @@
 
 pub mod cpu;
 pub mod env;
+pub mod hist;
 pub mod mem;
 pub mod probe;
 mod procfs;
+pub mod ring;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -35,6 +37,21 @@ pub trait Case {
     fn params(&self) -> Vec<(&'static str, String)>;
     /// Runs the case once in this process. `dir` is empty and private to this run.
     fn run(&self, dir: &Path, duration: Duration) -> io::Result<Vec<Metric>>;
+}
+
+/// Lets one bench binary mix cases of different scenarios.
+impl<C: Case + ?Sized> Case for Box<C> {
+    fn name(&self) -> String {
+        (**self).name()
+    }
+
+    fn params(&self) -> Vec<(&'static str, String)> {
+        (**self).params()
+    }
+
+    fn run(&self, dir: &Path, duration: Duration) -> io::Result<Vec<Metric>> {
+        (**self).run(dir, duration)
+    }
 }
 
 /// One measured value of a run.

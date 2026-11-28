@@ -17,6 +17,7 @@ pub struct ThreadHandle {
     pub name: &'static str,
     schedstat: PathBuf,
     stat: PathBuf,
+    status: PathBuf,
 }
 
 impl ThreadHandle {
@@ -41,6 +42,7 @@ impl ThreadHandle {
                         name,
                         schedstat: dir.join("schedstat"),
                         stat: dir.join("stat"),
+                        status: dir.join("status"),
                     });
                 }
                 _ if Instant::now() < deadline => thread::sleep(Duration::from_millis(1)),
@@ -53,7 +55,7 @@ impl ThreadHandle {
         }
     }
 
-    /// Reads the CPU time used so far. Does not allocate.
+    /// Reads the CPU time and context switches so far. Does not allocate.
     pub fn sample(&self) -> io::Result<CpuSample> {
         let mut buf = [0u8; 1024];
         let stat = procfs::read(&self.stat, &mut buf)?;
@@ -84,10 +86,21 @@ impl ThreadHandle {
                 .ok_or_else(|| procfs::malformed(&self.schedstat))?,
             Err(_) => TICK * (utime + stime) as u32,
         };
+        let mut buf = [0u8; 4096];
+        let status = procfs::read(&self.status, &mut buf)?;
+        let count = |key: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(key))
+                .and_then(|v| v.trim().parse().ok())
+                .ok_or_else(|| procfs::malformed(&self.status))
+        };
         Ok(CpuSample {
             on_cpu,
             utime,
             stime,
+            voluntary: count("voluntary_ctxt_switches:")?,
+            involuntary: count("nonvoluntary_ctxt_switches:")?,
         })
     }
 }
@@ -101,6 +114,8 @@ pub struct CpuSample {
     on_cpu: Duration,
     utime: u64,
     stime: u64,
+    voluntary: u64,
+    involuntary: u64,
 }
 
 impl CpuSample {
@@ -116,6 +131,8 @@ impl CpuSample {
             } else {
                 sys as f64 / (user + sys) as f64
             },
+            voluntary: self.voluntary - earlier.voluntary,
+            involuntary: self.involuntary - earlier.involuntary,
         }
     }
 }
@@ -126,4 +143,8 @@ pub struct CpuUsage {
     pub cpu: Duration,
     /// Share of `cpu` spent in the kernel.
     pub sys_ratio: f64,
+    /// Times the thread blocked (e.g. waiting for a wake-up).
+    pub voluntary: u64,
+    /// Times the thread was preempted.
+    pub involuntary: u64,
 }

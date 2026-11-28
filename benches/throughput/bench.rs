@@ -21,12 +21,11 @@ use std::sync::mpsc as std_mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use spoolith::{ChecksumMode, Config, Preallocate, Ring, SyncMode};
-use tokio::runtime::{Builder, LocalOptions};
+use spoolith::{ChecksumMode, Config, Ring, SyncMode};
 use tokio::sync::mpsc;
-use tokio::task::spawn_local;
 
 use crate::common::probe::{Probe, ProbeResult};
+use crate::common::ring::{self, ring_thread};
 use crate::common::{self, Metric};
 
 const PAYLOADS: [usize; 4] = [16, 64, 256, 1024];
@@ -122,7 +121,10 @@ impl common::Case for Case {
 
     fn run(&self, dir: &Path, duration: Duration) -> io::Result<Vec<Metric>> {
         let path = dir.join("bench.ring");
-        let out = run(self, config(&path, self.sync, self.checksum), duration)?;
+        let mut cfg = ring::config(&path);
+        cfg.sync = self.sync;
+        cfg.checksum = self.checksum;
+        let out = run(self, cfg, duration)?;
         // the file is 64 MiB; do not keep one per run until the parent cleans up
         std::fs::remove_file(&path)?;
         let secs = out.elapsed.as_secs_f64();
@@ -153,23 +155,6 @@ impl common::Case for Case {
         metrics.extend(out.probe.metrics(out.appends));
         Ok(metrics)
     }
-}
-
-fn config(path: &Path, sync: SyncMode, checksum: ChecksumMode) -> Config {
-    let seg = 256 << 10;
-    // 64 MiB on disk, 16 MiB in memory
-    let mut cfg = Config::new(path, 256);
-    cfg.segment_size = seg;
-    cfg.memory_segments = 64;
-    cfg.runway_segments = 16;
-    cfg.max_flush_bytes = 8 * u64::from(seg);
-    cfg.flush_interval = Duration::from_millis(100);
-    cfg.flush_threshold = 8 * u64::from(seg);
-    cfg.io.preallocate = Preallocate::Fallocate;
-    cfg.warm_segments = 1;
-    cfg.sync = sync;
-    cfg.checksum = checksum;
-    cfg
 }
 
 fn run(case: &Case, cfg: Config, duration: Duration) -> io::Result<Outcome> {
@@ -214,26 +199,6 @@ fn run(case: &Case, cfg: Config, duration: Duration) -> io::Result<Outcome> {
             ring.join().unwrap()
         }
     }
-}
-
-/// Opens the ring on a `LocalRuntime`, runs `body` next to the driver, then shuts down.
-fn ring_thread<B, F>(cfg: Config, body: B) -> io::Result<Outcome>
-where
-    B: FnOnce(Ring) -> F,
-    F: Future<Output = io::Result<Outcome>>,
-{
-    let rt = Builder::new_current_thread()
-        .enable_time()
-        .build_local(LocalOptions::default())?;
-    let (ring, driver) = Ring::open(cfg)?;
-    rt.block_on(async {
-        let driver = spawn_local(driver.run());
-        let out = body(ring.clone()).await?;
-        // the final flush is not part of the measured time
-        ring.shutdown().await?;
-        driver.await.map_err(io::Error::other)??;
-        Ok(out)
-    })
 }
 
 /// Appends in a loop on the ring thread until `duration` has passed.
