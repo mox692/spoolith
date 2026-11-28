@@ -7,6 +7,7 @@ mod crash_sim;
 mod file_backend;
 mod monitor;
 mod reader;
+mod remote;
 mod ring;
 
 use std::io;

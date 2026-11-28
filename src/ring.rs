@@ -20,6 +20,8 @@ use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use tokio::sync::mpsc;
+
 use tokio::time::Instant;
 
 use crate::commit::{CommitSlot, CommitWake, commit_slots};
@@ -29,6 +31,7 @@ use crate::frame::{FRAME_HDR, frame_len};
 use crate::io::thread::{FileStorage, ThreadBackend};
 use crate::io::{IoBackend, Storage};
 use crate::monitor::RingMonitor;
+use crate::remote::{ControlReceiver, RingHandle, Subscribe, control_channel, serve};
 
 /// A handle to the ring. Cloning is cheap and all clones share one ring. !Send.
 ///
@@ -44,6 +47,8 @@ pub struct Ring {
 #[must_use = "the driver must be run (e.g. `tokio::task::spawn_local(driver.run())`) for flushes to happen"]
 pub struct RingDriver {
     inner: Rc<Inner>,
+    /// Subscribe requests from `RingHandle`s. Dropped with the driver, which makes them fail.
+    control: ControlReceiver,
 }
 
 /// A record borrowed from the ring memory.
@@ -159,6 +164,7 @@ pub(crate) struct Inner {
     /// Indexed like the reader slots of the header.
     pub(crate) commits: RefCell<Vec<CommitSlot>>,
     pub(crate) commit_wake: Arc<CommitWake>,
+    control: mpsc::UnboundedSender<Subscribe>,
 }
 
 impl Ring {
@@ -179,6 +185,7 @@ impl Ring {
         let backend = ThreadBackend::spawn(storage, core.memory().clone())?;
         let durable = core.durable();
         let commits = commit_slots(&core);
+        let (control_tx, control) = control_channel();
         let inner = Rc::new(Inner {
             core,
             backend: RefCell::new(Some(backend)),
@@ -196,13 +203,14 @@ impl Ring {
             waiters: WakerList::default(),
             append_waiters: WakerList::default(),
             commits: RefCell::new(commits),
+            control: control_tx,
             commit_wake: Arc::default(),
         });
         Ok((
             Ring {
                 inner: inner.clone(),
             },
-            RingDriver { inner },
+            RingDriver { inner, control },
         ))
     }
 
@@ -326,6 +334,11 @@ impl Ring {
         Ok(self.inner.read_record(pos, write, f)?.1)
     }
 
+    /// A handle that can be sent to other threads to subscribe to the ring.
+    pub fn handle(&self) -> RingHandle {
+        RingHandle::new(self.inner.control.clone(), self.monitor())
+    }
+
     /// A handle that observes the positions of this ring from other threads.
     pub fn monitor(&self) -> RingMonitor {
         RingMonitor {
@@ -401,8 +414,12 @@ impl RingDriver {
     ///
     /// Data is flushed `flush_interval` after it was appended, or right away once
     /// `flush_threshold` bytes are waiting, a `flush` barrier waits, or an append stalls (section 7.1).
-    pub async fn run(self) -> io::Result<()> {
-        let inner = &*self.inner;
+    ///
+    /// It also serves `RingHandle::subscribe`, spawning a pump task per subscription with
+    /// `spawn_local`, so it must run in a `LocalRuntime` or a `LocalSet`.
+    pub async fn run(mut self) -> io::Result<()> {
+        let rc = self.inner.clone();
+        let inner = &*rc;
         let core = &inner.core;
         let mut sleep = Box::pin(tokio::time::sleep(Duration::ZERO));
         // the oldest data waiting to be flushed must be flushed by this time
@@ -494,6 +511,10 @@ impl RingDriver {
             let mut committed = pin!(commit_wake.notify.notified());
             poll_fn(|cx| {
                 if inner.kicked.get() || committed.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(());
+                }
+                if let Poll::Ready(Some(req)) = self.control.poll_recv(cx) {
+                    serve(&rc, req);
                     return Poll::Ready(());
                 }
                 if wake_at.is_some() && sleep.as_mut().poll(cx).is_ready() {

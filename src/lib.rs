@@ -11,6 +11,7 @@ mod monitor;
 mod pos;
 mod reader;
 mod recovery;
+mod remote;
 mod ring;
 
 #[cfg(test)]
@@ -21,4 +22,5 @@ pub use config::{ChecksumMode, Config, IoConfig, Preallocate, SyncMode};
 pub use core::RecoveryInfo;
 pub use monitor::{ReaderPosition, RingMonitor};
 pub use reader::{Reader, ReaderKind, ReaderOptions, StartAt, Visibility};
+pub use remote::{Batch, Event, RingHandle, SubscribeOptions, Subscription};
 pub use ring::{AppendError, ReadError, Record, Ring, RingDriver};

@@ -83,48 +83,51 @@ impl Ring {
     /// Reading from disk is not implemented yet: a blocking reader whose committed position is
     /// older than the memory window fails with `NotFound` (a lossy one starts with `Lagged`).
     pub fn reader(&self, opts: ReaderOptions) -> io::Result<Reader> {
-        let inner = &self.inner;
-        let core = &inner.core;
-        let name = opts.name.as_deref().map(encode_name).transpose()?;
-        let pos = match opts.start {
-            StartAt::Oldest => core.mem_low(),
-            StartAt::Latest => core.write_pos(),
-            StartAt::Committed => {
-                let name = name
-                    .as_ref()
-                    .ok_or_else(|| invalid("StartAt::Committed needs a reader name"))?;
-                inner
-                    .committed(name)
-                    .map_or(core.mem_low(), |c| c.min(core.write_pos()))
-            }
-        };
-        if !pos.is_multiple_of(FRAME_HDR) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "the committed position is not a record boundary",
-            ));
-        }
-        if opts.kind == ReaderKind::Blocking && pos < core.mem_low() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "the committed position is older than the memory window",
-            ));
-        }
-        let commit = name
-            .map(|name| inner.claim_commit_slot(&name, pos))
-            .transpose()?;
-        let pos = Rc::new(Cell::new(pos));
-        if opts.kind == ReaderKind::Blocking {
-            core.register_blocking_reader(&pos);
-        }
-        Ok(Reader {
-            inner: inner.clone(),
-            pos,
-            kind: opts.kind,
-            visibility: opts.visibility,
-            commit,
-        })
+        new_reader(&self.inner, opts)
     }
+}
+
+pub(crate) fn new_reader(inner: &Rc<Inner>, opts: ReaderOptions) -> io::Result<Reader> {
+    let core = &inner.core;
+    let name = opts.name.as_deref().map(encode_name).transpose()?;
+    let pos = match opts.start {
+        StartAt::Oldest => core.mem_low(),
+        StartAt::Latest => core.write_pos(),
+        StartAt::Committed => {
+            let name = name
+                .as_ref()
+                .ok_or_else(|| invalid("StartAt::Committed needs a reader name"))?;
+            inner
+                .committed(name)
+                .map_or(core.mem_low(), |c| c.min(core.write_pos()))
+        }
+    };
+    if !pos.is_multiple_of(FRAME_HDR) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the committed position is not a record boundary",
+        ));
+    }
+    if opts.kind == ReaderKind::Blocking && pos < core.mem_low() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the committed position is older than the memory window",
+        ));
+    }
+    let commit = name
+        .map(|name| inner.claim_commit_slot(&name, pos))
+        .transpose()?;
+    let pos = Rc::new(Cell::new(pos));
+    if opts.kind == ReaderKind::Blocking {
+        core.register_blocking_reader(&pos);
+    }
+    Ok(Reader {
+        inner: inner.clone(),
+        pos,
+        kind: opts.kind,
+        visibility: opts.visibility,
+        commit,
+    })
 }
 
 impl Reader {
