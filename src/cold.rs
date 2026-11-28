@@ -198,6 +198,8 @@ impl ColdCursor {
             && (self.inflight.is_empty() || inner.cold_starved.get() == 0)
         {
             let seg = self.next_issue;
+            // TODO: allocate the buffers aligned to the block size once reads use O_DIRECT,
+            // which requires it. Buffered reads do not care.
             let buf = inner
                 .cold_bufs
                 .borrow_mut()
