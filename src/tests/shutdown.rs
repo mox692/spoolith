@@ -10,9 +10,9 @@ use super::{MAX_PAYLOAD, Records, SimRing, TEST_TIMEOUT, payload, read_to};
 use crate::config::Config;
 use crate::frame::frame_len;
 use crate::io::sim::{SimDisk, SimRng};
-use crate::reader::{ReaderOptions, StartAt};
+use crate::reader::{ReaderOptions, StartAt, Visibility};
 use crate::remote::{Delivery, Event, SubscribeOptions};
-use crate::ring::Ring;
+use crate::ring::{ReadError, Ring};
 
 /// Long enough never to end a wait in these tests, unless they test it
 const LONG: Duration = TEST_TIMEOUT.saturating_mul(3);
@@ -134,6 +134,83 @@ fn waits_for_a_local_named_reader() {
         driver.await.unwrap().unwrap();
     });
     assert_eq!(durable_commit(&cfg, &disk), end_of(&oracle));
+}
+
+/// Consumers may commit their last records only once there is nothing more to read. A durable
+/// reader must therefore end as soon as everything is durable and read: if it waited for the
+/// shutdown to complete, the shutdown would wait for that commit until the timeout
+#[test]
+fn durable_readers_end_before_the_final_header() {
+    for flushed in [false, true] {
+        let cfg = shutdown_config(LONG);
+        let disk = new_disk(&cfg);
+        let mut oracle = Vec::new();
+        runtime().block_on(async {
+            let (ring, driver) = open(&cfg, &disk);
+            let driver = spawn_local(driver.run());
+            let durable = |name| ReaderOptions {
+                visibility: Visibility::Durable,
+                ..oldest(Some(name))
+            };
+            let mut sub = ring
+                .handle()
+                .subscribe(SubscribeOptions {
+                    reader: durable("remote"),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let remote = spawn_local(async move {
+                let (mut got, mut end) = (Vec::new(), 0);
+                while let Some(event) = sub.recv().await {
+                    let Event::Data(batch) = event else {
+                        panic!("unexpected {event:?}");
+                    };
+                    got.extend(batch.records().map(|r| (r.pos, r.data.to_vec())));
+                    end = batch.end_pos();
+                }
+                sub.commit(end);
+                got
+            });
+            let mut reader = ring.reader(durable("local")).unwrap();
+            let local = spawn_local(async move {
+                let mut got = Vec::new();
+                loop {
+                    match reader.ready().await {
+                        Err(ReadError::Closed) => break,
+                        res => res.unwrap(),
+                    }
+                    while let Some(r) = reader.read_with(|r| (r.pos, r.data.to_vec())).unwrap() {
+                        got.push(r);
+                    }
+                }
+                reader.commit_handle().unwrap().commit(reader.position());
+                got
+            });
+
+            fill(&ring, &mut oracle, 12).await;
+            let end = ring.write_pos();
+            if flushed {
+                ring.flush().await.unwrap();
+                // the readers are waiting for more
+                while ring.monitor().readers().iter().any(|r| r.pos < end) {
+                    yield_now().await;
+                }
+            }
+            assert_eq!(ring.durable_pos() == end, flushed);
+            tokio::time::timeout(TEST_TIMEOUT, ring.shutdown())
+                .await
+                .expect("the shutdown and the readers waited for each other")
+                .unwrap();
+            assert_eq!(remote.await.unwrap(), oracle);
+            assert_eq!(local.await.unwrap(), oracle);
+            driver.await.unwrap().unwrap();
+        });
+        let ring = SimRing::open(cfg.clone(), disk.crash(&mut SimRng::new(0))).unwrap();
+        for slot in ring.core.reader_slots() {
+            assert_eq!(slot.committed, end_of(&oracle));
+        }
+    }
 }
 
 /// A named reader that does not commit holds the shutdown back until `shutdown_timeout`, and

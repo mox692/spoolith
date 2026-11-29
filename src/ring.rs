@@ -761,9 +761,15 @@ impl Inner {
         self.state.get() == State::Open
     }
 
-    /// The durable position may still advance (the ring is open or flushing what is left).
+    /// The durable position may still advance: the ring is open, or closing with data left to
+    /// flush. Must be false before the final header, which waits for commits: a consumer may
+    /// make its last one only after its reader has ended.
     pub(crate) fn may_flush(&self) -> bool {
-        matches!(self.state.get(), State::Open | State::Closing)
+        match self.state.get() {
+            State::Open => true,
+            State::Closing => self.core.durable() < self.core.write_pos(),
+            State::Closed | State::Failed => false,
+        }
     }
 
     fn failure(&self) -> io::Error {
