@@ -61,9 +61,10 @@ pub(crate) unsafe fn recover<S: Storage>(
     // 3.
     let tail = header.tail.min(head);
 
-    // 4. Load into memory [seg_start(head), head) of the segment containing head, plus warm_segments segments before it.
+    // 4. Load into memory the segment containing the byte just before head, up to head, plus warm_segments segments before it.
+    // If head is on a segment boundary, this shows whether only padding is after a commit.
     let warm = u64::from(cfg.warm_segments) * geo.seg_size();
-    let mem_valid_low = tail.max(geo.seg_start(head).saturating_sub(warm));
+    let mem_valid_low = tail.max(geo.last_seg_start(head).saturating_sub(warm));
     for p in geo.pieces(mem_valid_low, head).iter() {
         // SAFETY: the caller guarantees mem is not referenced from anywhere else.
         storage.read_at(unsafe { mem.slice_mut(p.mem_off, p.len) }, p.disk_off)?;
