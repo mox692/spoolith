@@ -186,6 +186,7 @@ Status: Draft / 2026-11-29 作成
 ```
 
 - 1 世代の append は、`write_pos − 世代の開始位置 ≥ (H − 2)·S` になったら止める。最後の 1 件で進むのは最大 2 セグメント未満（padding + レコード）なので、1 世代で進む量は H·S 未満になる。検査時に `tail ≤ 世代の開始位置` であることも確かめるので、**その世代の全件が検査対象になる**。H ≥ 3 の構成で使う。
+- channel の容量は件数ではなく合計バイト数（約 8 MiB）から決める。件数だけで決めると、1 MiB のレコードで約 1 GiB のメモリを使う。
 - 上限に達したら ring thread が channel の受信側を閉じ、producer は送信エラーで止まる。channel に残ったレコードは append されていないので、次の世代の producer が `最後に append した id + 1` から送り直す。
 
 ### 2.5 空振りを防ぐ
@@ -454,7 +455,7 @@ tests/e2e/
     ring.rs        producer、ring thread、ingest、Full の計数
     uploader.rs    擬似 uploader
     disk.rs        verify_disk、世代方式（§2.4）
-    watchdog.rs    進捗の監視（§2.6）
+    watchdog.rs    シナリオの実行、進捗の監視、失敗時のファイルの保存（§2.6）
   persist.rs       A
   upload.rs        B
   restart.rs       D
@@ -559,7 +560,7 @@ e2e の harness は使わず、小さな再現テストを `src/tests/` に置�
 #### T1 の内訳（P0）: 土台と A
 
 - [x] T1a. レコードの生成と検査、Checker、SegmentIndex。Checker が壊れた入力を必ず検出するテストも書く（§2.2、§2.3）
-- [ ] T1b. producer、ring thread、`verify_disk`、進捗の監視、seed と config の表示、失敗時の ring ファイルの保存（§2.4、§2.6）
+- [x] T1b. producer、ring thread、`verify_disk`、進捗の監視、seed と config の表示、失敗時の ring ファイルの保存（§2.4、§2.6）
 - [ ] T1c. A1 と A2。A1 は 5 つの構成すべて、A2 は `small` / `odd` / `medium` で行う。周回数の検査も入れる（§3 A）
 - [ ] T1d. PR の CI に `cargo test --test e2e` を追加する（Miri からの除外は、ファイルを追加した時点で必要なので T1a で入れた）。A を入れた時点の実行時間を Linux / macOS で測り、1 回の量を決める（§6）
 - [ ] T1e. flush の設定、`SyncMode::Data`、`PerRecord` を変えた A（§4.2）

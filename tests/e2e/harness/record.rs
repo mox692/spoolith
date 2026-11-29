@@ -25,6 +25,16 @@ pub enum Lengths {
     },
 }
 
+impl Lengths {
+    pub fn max(&self) -> usize {
+        match *self {
+            Lengths::Fixed(len) => len,
+            Lengths::Uniform { max, .. } => max,
+            Lengths::Edges { max_payload } => max_payload,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Records {
     pub seed: u64,
