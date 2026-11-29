@@ -10,7 +10,7 @@ use tokio::task::{spawn_local, yield_now};
 
 use super::ring::{config, new_disk, open, runtime};
 use super::{MAX_PAYLOAD, Records, S, payload, read_to};
-use crate::reader::{Reader, ReaderOptions, StartAt, Visibility};
+use crate::reader::{LagPolicy, Reader, ReaderOptions, StartAt, Visibility};
 use crate::ring::{ReadError, Ring};
 
 const SEG: u64 = S as u64;
@@ -97,7 +97,13 @@ fn lagged_reader_skips_to_tail() {
     runtime().block_on(async {
         let (ring, driver) = open(&cfg, &disk);
         let driver = spawn_local(driver.run());
-        let mut reader = ring.reader(oldest(Visibility::Written)).unwrap();
+        // resume exactly at tail
+        let mut reader = ring
+            .reader(ReaderOptions {
+                lag_policy: LagPolicy::Oldest { slack_segments: 0 },
+                ..oldest(Visibility::Written)
+            })
+            .unwrap();
         let mut oracle = Vec::new();
         for i in 0..8 {
             let p = payload(i, MAX_PAYLOAD);

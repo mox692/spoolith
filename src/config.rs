@@ -40,6 +40,15 @@ pub struct Config {
     /// Segments read from disk at once by all readers together (at least 1). Bounds the memory
     /// used for reading from disk to about this many segments.
     pub cold_max_inflight: u32,
+    /// A lossy reader does not read the segments this close to `tail` from disk: the writer
+    /// would likely overtake them before the read completes, and the reader would read
+    /// nothing but keep re-reading. It lags (skips ahead) instead. Should be above
+    /// `cold_readahead`.
+    pub cold_guard_segments: u32,
+    /// How long `shutdown` waits for the live named readers to commit every record before it
+    /// writes the final header. Their commits are persisted with it, so that they do not read
+    /// the same records again after a restart. `Duration::ZERO` does not wait.
+    pub shutdown_timeout: Duration,
 }
 
 impl Config {
@@ -61,6 +70,8 @@ impl Config {
             warm_segments: 0,
             cold_readahead: 4,
             cold_max_inflight: 16,
+            cold_guard_segments: 5,
+            shutdown_timeout: Duration::from_secs(5),
         }
     }
 

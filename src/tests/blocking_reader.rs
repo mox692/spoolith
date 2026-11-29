@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::task::{spawn_local, yield_now};
 
 use super::ring::{config, new_disk, open, runtime};
-use super::{MAX_PAYLOAD, Records, S, payload};
+use super::{MAX_PAYLOAD, Records, S, payload, read_to};
 use crate::reader::{Reader, ReaderKind, ReaderOptions, StartAt, Visibility};
 use crate::ring::{AppendError, ReadError, Ring};
 
@@ -18,7 +18,7 @@ fn blocking(ring: &Ring, visibility: Visibility) -> Reader {
         kind: ReaderKind::Blocking,
         visibility,
         start: StartAt::Oldest,
-        name: None,
+        ..Default::default()
     })
     .unwrap()
 }
@@ -59,7 +59,9 @@ async fn wait_for_stall(appended: &RefCell<Records>, n: usize) {
     assert_eq!(appended.borrow().len(), n);
 }
 
-/// With M = 2 the writer can be at most one segment ahead of the reader
+/// The writer goes on while the reader falls behind the memory window (it reads from disk),
+/// and waits only before `tail` would pass it: with D = 7 and R = 1 (H = 5), at most 5 segments
+/// ahead of the reader's
 #[test]
 fn writer_waits_for_blocking_reader() {
     let cfg = config(2, 7, 1);
@@ -68,21 +70,22 @@ fn writer_waits_for_blocking_reader() {
         let (ring, driver) = open(&cfg, &disk);
         let driver = spawn_local(driver.run());
         let mut reader = blocking(&ring, Visibility::Written);
-        let (appended, appender) = spawn_appender(&ring, 6);
-        // entering segment 2 would move mem_low past the reader at 0
-        wait_for_stall(&appended, 2).await;
+        let (appended, appender) = spawn_appender(&ring, 12);
+        // entering segment 6 would move tail past the reader at 0
+        wait_for_stall(&appended, 6).await;
+        assert!(ring.mem_low() > 0, "the reader is behind the memory window");
         // everything is durable, so it is the reader that holds the writer
         ring.flush().await.unwrap();
         assert_eq!(ring.try_append(&[1]), Err(AppendError::Full));
 
         let mut read = Vec::new();
-        while read.len() < 6 {
+        while read.len() < 12 {
             match reader.read_with(|r| (r.pos, r.data.to_vec())).unwrap() {
                 Some(r) => read.push(r),
                 None => reader.ready().await.unwrap(),
             }
-            // the writer stays within the segment after the reader's
-            let limit = reader.position() / SEG * SEG + 2 * SEG;
+            // the writer stays within 5 segments after the reader's
+            let limit = reader.position() / SEG * SEG + 6 * SEG;
             let last = appended.borrow().last().unwrap().0;
             assert!(last < limit, "the writer at {last} passed {limit}");
         }
@@ -102,8 +105,8 @@ fn dropping_blocking_reader_releases_writer() {
         let (ring, driver) = open(&cfg, &disk);
         let driver = spawn_local(driver.run());
         let reader = blocking(&ring, Visibility::Durable);
-        let (appended, appender) = spawn_appender(&ring, 6);
-        wait_for_stall(&appended, 2).await;
+        let (appended, appender) = spawn_appender(&ring, 12);
+        wait_for_stall(&appended, 6).await;
         drop(reader);
         tokio::time::timeout(Duration::from_secs(10), appender)
             .await
@@ -155,30 +158,35 @@ fn shutdown_releases_stalled_append() {
         let (ring, driver) = open(&cfg, &disk);
         let driver = spawn_local(driver.run());
         let _reader = blocking(&ring, Visibility::Written);
-        let (appended, appender) = spawn_appender(&ring, 6);
-        wait_for_stall(&appended, 2).await;
+        let (appended, appender) = spawn_appender(&ring, 12);
+        wait_for_stall(&appended, 6).await;
         ring.shutdown().await.unwrap();
         assert_eq!(appender.await.unwrap(), Err(AppendError::Closed));
         driver.await.unwrap().unwrap();
     });
 }
 
+/// A blocking reader starts at tail (reading from disk) and cannot move before it
 #[test]
-fn blocking_reader_cannot_seek_before_mem_low() {
+fn blocking_reader_cannot_seek_before_tail() {
     let cfg = config(2, 7, 1);
     let disk = new_disk(&cfg);
     runtime().block_on(async {
         let (ring, driver) = open(&cfg, &disk);
         let driver = spawn_local(driver.run());
-        for i in 0..4 {
-            ring.append(&payload(i, MAX_PAYLOAD)).await.unwrap();
+        let mut oracle = Vec::new();
+        for i in 0..8 {
+            let p = payload(i, MAX_PAYLOAD);
+            oracle.push((ring.append(&p).await.unwrap(), p));
         }
-        let mem_low = ring.mem_low();
-        assert!(mem_low > 0);
+        let tail = ring.tail();
+        assert!(tail > 0 && tail < ring.mem_low());
         let mut reader = blocking(&ring, Visibility::Written);
-        assert_eq!(reader.position(), mem_low);
-        assert_eq!(reader.seek(0), Err(ReadError::NotInMemory { mem_low }));
-        reader.seek(mem_low).unwrap();
+        assert_eq!(reader.position(), tail);
+        assert_eq!(reader.seek(0), Err(ReadError::InvalidPosition));
+        reader.seek(tail).unwrap();
+        oracle.retain(|r| r.0 >= tail);
+        assert_eq!(read_to(&mut reader, ring.write_pos()).await, oracle);
         ring.shutdown().await.unwrap();
         driver.await.unwrap().unwrap();
     });

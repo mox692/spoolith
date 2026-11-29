@@ -9,10 +9,10 @@ use tokio::task::{spawn_local, yield_now};
 use super::ring::{config, new_disk, open, runtime};
 use super::{MAX_PAYLOAD, Records, SimRing, payload};
 use crate::config::Config;
-use crate::io::sim::{SimDisk, SimRng};
+use crate::io::sim::{HeldReads, SimDisk, SimRng};
 use crate::reader::{ReaderKind, ReaderOptions, StartAt};
 use crate::remote::{Event, RingHandle, SubscribeOptions, Subscription};
-use crate::ring::{AppendError, Ring};
+use crate::ring::{AppendError, ReadError, Ring};
 
 const _: () = {
     const fn send<T: Send>() {}
@@ -134,19 +134,19 @@ fn slow_consumer_holds_back_blocking_reader() {
         let writer = spawn_local({
             let ring = ring.clone();
             async move {
-                for i in 0..8 {
+                for i in 0..16 {
                     ring.append(&payload(i, MAX_PAYLOAD)).await?;
                 }
                 Ok::<_, AppendError>(())
             }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
-        // one batch in the channel, one held by the pump, and the writer one segment ahead
+        // the pump has read a batch or two, and the writer is at most 5 segments ahead (H = 5)
         assert!(!writer.is_finished());
-        assert!(ring.write_pos() <= 4 * 4096, "write={}", ring.write_pos());
+        assert!(ring.write_pos() <= 8 * 4096, "write={}", ring.write_pos());
 
         let mut got = 0;
-        while got < 8 {
+        while got < 16 {
             match within_timeout(sub.recv()).await.unwrap() {
                 Event::Data(batch) => got += batch.len(),
                 e => panic!("unexpected {e:?}"),
@@ -231,4 +231,92 @@ fn subscribe_fails_after_the_driver_stops() {
         .block_on(handle.subscribe(SubscribeOptions::default()))
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+}
+
+/// An unnamed subscription behind the memory window is not waited for at shutdown: it gets
+/// what was read from disk before the read threads closed, then `Event::Error(Unreachable)`. It
+/// must not end quietly, which would mean that every record was delivered
+#[test]
+fn lagging_subscription_reports_unreachable_at_shutdown() {
+    let mut cfg = config(2, 16, 1);
+    // reads only one segment ahead, so that most are still to be requested when the read
+    // threads close
+    cfg.cold_readahead = 1;
+    let disk = new_disk(&cfg);
+    with_ring(&cfg, &disk, async |ring| {
+        let mut oracle = Vec::new();
+        for i in 0..12 {
+            let p = payload(i, MAX_PAYLOAD);
+            oracle.push((ring.append(&p).await.unwrap(), p));
+        }
+        let mut sub = ring
+            .handle()
+            .subscribe(SubscribeOptions {
+                reader: oldest(ReaderKind::Lossy, None),
+                max_batch_bytes: 1,
+                capacity: 1,
+            })
+            .await
+            .unwrap();
+        // the pump is reading from disk, with chunks requested ahead
+        let mut got = match within_timeout(sub.recv()).await {
+            Some(Event::Data(batch)) => batch.len(),
+            e => panic!("unexpected {e:?}"),
+        };
+        ring.shutdown().await.unwrap();
+        let unreachable = loop {
+            match within_timeout(sub.recv()).await {
+                Some(Event::Data(batch)) => got += batch.len(),
+                Some(Event::Error(ReadError::Unreachable { pos })) => break pos,
+                e => panic!("unexpected {e:?}"),
+            }
+        };
+        assert!(
+            got < oracle.len(),
+            "only the chunks read before the shutdown"
+        );
+        assert_eq!(unreachable, oracle[got].0);
+        assert!(within_timeout(sub.recv()).await.is_none());
+    });
+}
+
+/// Reading from disk that keeps failing ends the subscription with `Event::Error`
+#[test]
+fn read_error_ends_subscription() {
+    let mut cfg = config(2, 16, 1);
+    cfg.cold_readahead = 1;
+    let disk = new_disk(&cfg);
+    runtime().block_on(async {
+        let reads = HeldReads::new(&disk);
+        let (ring, driver) =
+            Ring::with_backends(&cfg, disk.storage(), Box::new(reads.clone())).unwrap();
+        let driver = spawn_local(driver.run());
+        for i in 0..8 {
+            ring.append(&payload(i, MAX_PAYLOAD)).await.unwrap();
+        }
+        let mut sub = ring
+            .handle()
+            .subscribe(SubscribeOptions {
+                reader: oldest(ReaderKind::Lossy, None),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            within_timeout(async {
+                while reads.len() == 0 {
+                    yield_now().await;
+                }
+            })
+            .await;
+            reads.fail(0);
+        }
+        match within_timeout(sub.recv()).await {
+            Some(Event::Error(ReadError::Io { kind })) => assert_eq!(kind, io::ErrorKind::Other),
+            e => panic!("unexpected {e:?}"),
+        }
+        assert!(within_timeout(sub.recv()).await.is_none());
+        ring.shutdown().await.unwrap();
+        driver.await.unwrap().unwrap();
+    });
 }

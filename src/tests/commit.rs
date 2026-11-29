@@ -10,7 +10,7 @@ use super::{MAX_PAYLOAD, Records, SimRing, payload, read_to};
 use crate::config::Config;
 use crate::io::sim::{SimDisk, SimRng};
 use crate::reader::{Reader, ReaderKind, ReaderOptions, StartAt};
-use crate::ring::Ring;
+use crate::ring::{ReadError, Ring};
 
 fn named(name: &str, start: StartAt) -> ReaderOptions {
     ReaderOptions {
@@ -197,8 +197,9 @@ fn invalid_names_are_rejected() {
     });
 }
 
-/// After a restart only the current segment is in memory. A commit older than that cannot be
-/// served by a blocking reader yet; a lossy reader reads it from disk
+/// After a restart only the current segment is in memory. Both kinds of reader resume at an
+/// older commit from disk. Once tail has passed the commit, the records are gone: a blocking
+/// reader cannot be created there, and a lossy one lags
 #[test]
 fn commit_older_than_memory_window() {
     let cfg = commit_config();
@@ -216,16 +217,36 @@ fn commit_older_than_memory_window() {
 
     with_ring(&cfg, &disk, async |ring| {
         assert!(ring.mem_low() > 4096);
-        let blocking = ReaderOptions {
-            kind: ReaderKind::Blocking,
-            ..named("r", StartAt::Committed)
-        };
-        assert_eq!(
-            ring.reader(blocking).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
+        let mut blocking = ring.reader(blocking_named("r")).unwrap();
+        assert_eq!(blocking.position(), 4096);
+        assert_eq!(read_to(&mut blocking, ring.write_pos()).await, oracle[1..]);
+        drop(blocking);
         let mut lossy = ring.reader(named("r", StartAt::Committed)).unwrap();
         assert_eq!(lossy.position(), 4096);
         assert_eq!(read_to(&mut lossy, ring.write_pos()).await, oracle[1..]);
     });
+
+    with_ring(&cfg, &disk, async |ring| {
+        // no reader holds the writer: tail passes the commit
+        for i in 0..12 {
+            ring.append(&payload(i, MAX_PAYLOAD)).await.unwrap();
+        }
+        assert!(ring.tail() > 4096);
+        assert_eq!(
+            ring.reader(blocking_named("r")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let mut lossy = ring.reader(named("r", StartAt::Committed)).unwrap();
+        assert!(matches!(
+            lossy.read_with(|_| ()),
+            Err(ReadError::Lagged { .. })
+        ));
+    });
+}
+
+fn blocking_named(name: &str) -> ReaderOptions {
+    ReaderOptions {
+        kind: ReaderKind::Blocking,
+        ..named(name, StartAt::Committed)
+    }
 }

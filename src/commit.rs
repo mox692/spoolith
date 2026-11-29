@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use tokio::sync::Notify;
 
@@ -26,6 +26,9 @@ pub(crate) struct CommitWake {
 
 pub(crate) struct CommitSlot {
     committed: Arc<AtomicU64>,
+    /// Number of live `CommitHandle`s: while there are any, someone may still commit, and a
+    /// shutdown waits for it.
+    handles: Arc<AtomicUsize>,
     /// The position of the reader, mirrored for `RingMonitor`.
     pos: Arc<AtomicU64>,
     /// A live `Reader` uses this name.
@@ -41,20 +44,58 @@ pub(crate) struct Claim {
 
 /// Commits the position of a named reader. Send + Clone, so a consumer on another thread can
 /// commit what it has processed.
-#[derive(Clone)]
+///
+/// A shutdown waits (up to `Config::shutdown_timeout`) while a handle of a name is alive and
+/// has not committed every record, including handles that outlive their reader.
 pub struct CommitHandle {
     committed: Arc<AtomicU64>,
+    handles: Arc<AtomicUsize>,
     wake: Arc<CommitWake>,
+}
+
+impl CommitHandle {
+    fn new(slot: &CommitSlot, wake: &Arc<CommitWake>) -> Self {
+        slot.handles.fetch_add(1, Ordering::Relaxed);
+        CommitHandle {
+            committed: slot.committed.clone(),
+            handles: slot.handles.clone(),
+            wake: wake.clone(),
+        }
+    }
+
+    fn wake_driver(&self) {
+        if self.wake.armed.swap(false, Ordering::AcqRel) {
+            self.wake.notify.notify_one();
+        }
+    }
+}
+
+impl Clone for CommitHandle {
+    fn clone(&self) -> Self {
+        self.handles.fetch_add(1, Ordering::Relaxed);
+        CommitHandle {
+            committed: self.committed.clone(),
+            handles: self.handles.clone(),
+            wake: self.wake.clone(),
+        }
+    }
+}
+
+impl Drop for CommitHandle {
+    fn drop(&mut self) {
+        // decremented first, so that the woken driver sees it
+        if self.handles.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.wake_driver();
+        }
+    }
 }
 
 impl CommitHandle {
     /// Records that every record before `pos` has been processed; pass `Record::next_pos`. Never
     /// moves backwards. Persisted by the next flush, at most `flush_interval` later.
     pub fn commit(&self, pos: u64) {
-        if self.committed.fetch_max(pos, Ordering::Release) < pos
-            && self.wake.armed.swap(false, Ordering::AcqRel)
-        {
-            self.wake.notify.notify_one();
+        if self.committed.fetch_max(pos, Ordering::Release) < pos {
+            self.wake_driver();
         }
     }
 
@@ -99,6 +140,7 @@ fn new_slot(mirror: &Mirror, slot: &ReaderSlot) -> CommitSlot {
     });
     CommitSlot {
         committed,
+        handles: Arc::default(),
         pos,
         active: Cell::new(false),
     }
@@ -154,16 +196,22 @@ impl Inner {
         slot.pos.store(pos, Ordering::Relaxed);
         Ok(Claim {
             index,
-            handle: CommitHandle {
-                committed: slot.committed.clone(),
-                wake: self.commit_wake.clone(),
-            },
+            handle: CommitHandle::new(slot, &self.commit_wake),
             pos: slot.pos.clone(),
         })
     }
 
     pub(crate) fn release_commit_slot(&self, index: usize) {
         self.commits.borrow()[index].active.set(false);
+    }
+
+    /// Every name with a live `CommitHandle` has committed every record: a shutdown need not
+    /// wait any longer.
+    pub(crate) fn commits_settled(&self) -> bool {
+        let write = self.core.write_pos();
+        self.commits.borrow().iter().all(|s| {
+            s.handles.load(Ordering::Acquire) == 0 || s.committed.load(Ordering::Acquire) >= write
+        })
     }
 
     /// Copies the commits into the next header. Returns whether any changed. A commit past the
