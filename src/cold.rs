@@ -117,7 +117,7 @@ impl ColdCursor {
                 return if inner.is_open() {
                     Ok(ColdRead::Pending)
                 } else {
-                    Err(ReadError::Closed)
+                    Err(ReadError::Unreachable { pos })
                 };
             }
             debug_assert_eq!(self.inflight[0].seg, seg, "chunks are taken in order");
@@ -155,8 +155,8 @@ impl ColdCursor {
         &chunk.buf[off..off + len]
     }
 
-    /// Ready once `next(pos)` would not return `Pending`. `Err(Closed)` once the ring is closed
-    /// and the chunks read before cannot take the reader further.
+    /// Ready once `next(pos)` would not return `Pending`. `Err(Unreachable)` once the ring is
+    /// closed and the chunks read before cannot take the reader further.
     pub fn poll_ready(&mut self, pos: u64, cx: &mut Context<'_>) -> Poll<Result<(), ReadError>> {
         if self.holds(pos) {
             return Poll::Ready(Ok(()));
@@ -165,7 +165,7 @@ impl ColdCursor {
         if self.inflight.is_empty() {
             if !self.inner.is_open() {
                 self.stop_waiting();
-                return Poll::Ready(Err(ReadError::Closed));
+                return Poll::Ready(Err(ReadError::Unreachable { pos }));
             }
             // every reader together has `cold_max_inflight` chunks in flight
             if self.waiting.is_none() {

@@ -236,7 +236,8 @@ fn read_errors_are_retried() {
 }
 
 /// After shutdown, a reader behind the memory window still gets the chunks requested before,
-/// then `Closed`: the read threads are gone and no new read is requested
+/// then `Unreachable` (not `Closed`: records are left on disk): the read threads are gone and
+/// no new read is requested
 #[test]
 fn shutdown_stops_reading_from_disk() {
     let mut cfg = config(2, 16, 1);
@@ -254,6 +255,9 @@ fn shutdown_stops_reading_from_disk() {
         // took it and requested segment 2 instead
         let first = read_one(&mut reader).unwrap();
         let requested = if first.is_some() { 3 } else { 2 };
+        let unreachable_at = |segs: usize| ReadError::Unreachable {
+            pos: segs as u64 * SEG,
+        };
         ring.shutdown().await.unwrap();
         driver.await.unwrap().unwrap();
         // joined: they finished the requested reads
@@ -265,15 +269,15 @@ fn shutdown_stops_reading_from_disk() {
                 Ok(Some(r)) => got.push(r),
                 Ok(None) => panic!("the requested chunks are read by now"),
                 Err(e) => {
-                    assert_eq!(e, ReadError::Closed);
+                    assert_eq!(e, unreachable_at(requested));
                     break;
                 }
             }
         }
         assert_eq!(got, oracle[..requested]);
-        assert_eq!(reader.ready().await, Err(ReadError::Closed));
-        assert_eq!(read_one(&mut idle), Err(ReadError::Closed));
-        assert_eq!(idle.ready().await, Err(ReadError::Closed));
+        assert_eq!(reader.ready().await, Err(unreachable_at(requested)));
+        assert_eq!(read_one(&mut idle), Err(unreachable_at(0)));
+        assert_eq!(idle.ready().await, Err(unreachable_at(0)));
     });
 }
 
@@ -299,7 +303,7 @@ fn shutdown_wakes_readers_waiting_for_room() {
             .await
             .expect("not woken")
             .unwrap();
-        assert_eq!(res, Err(ReadError::Closed));
+        assert_eq!(res, Err(ReadError::Unreachable { pos: 0 }));
         drop(a);
         driver.await.unwrap().unwrap();
     });

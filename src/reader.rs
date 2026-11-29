@@ -228,8 +228,8 @@ impl Reader {
     /// Waits until there may be something to read: a record, or a `Lagged` error. It can resolve
     /// with nothing to read (`read_with` then returns `Ok(None)`), for example when the writer
     /// moved to the next segment. Returns `Err(Closed)` once every record has been read and no
-    /// more will come, or once the ring has stopped being open while the reader is behind the
-    /// memory window.
+    /// more will come. Returns `Err(Unreachable)` if the ring is closed while the reader is behind
+    /// the memory window, with records left on disk.
     pub async fn ready(&mut self) -> Result<(), ReadError> {
         let (pos, visibility) = (self.pos.get(), self.visibility);
         if self.is_cold(pos) {
