@@ -23,10 +23,16 @@ pub enum Delay {
     Fixed(Duration),
     /// Up to this long.
     Random(Duration),
+    /// No time at all, but each `every`th upload takes this long.
+    Stops {
+        every: u64,
+        stop: Duration,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Uploader {
+    pub visibility: Visibility,
     /// Uploads once the payloads add up to this,
     pub max_bytes: usize,
     /// or this long after the first one came.
@@ -42,6 +48,12 @@ pub struct Uploads {
     pub batches: u64,
     /// Batches after which the reader was behind the memory window, so it read from disk.
     pub cold: u64,
+    /// Batches after which it was not, so it read from memory.
+    pub hot: u64,
+    /// Batches that were not durable yet.
+    pub not_durable: u64,
+    /// Uploads that did not wait for more any longer.
+    pub lingered: u64,
 }
 
 struct State<'a> {
@@ -70,7 +82,7 @@ impl Uploader {
                 .subscribe(SubscribeOptions {
                     reader: ReaderOptions {
                         kind: ReaderKind::Blocking,
-                        visibility: Visibility::Durable,
+                        visibility: self.visibility,
                         start: StartAt::Committed,
                         name: Some(UPLOADER.into()),
                         ..Default::default()
@@ -94,14 +106,23 @@ impl Uploader {
                 let Event::Data(batch) = event else {
                     panic!("unexpected {event:?}");
                 };
-                // it was durable before it was sent
                 let (end, durable) = (batch.end_pos(), monitor.durable_pos());
-                assert!(end <= durable, "got {end}, but only {durable} is durable");
-                // in this order: mem_low only grows, so a reader behind it really was behind
-                let mem_low = monitor.mem_low();
+                if end > durable {
+                    // a durable reader only gets what was durable before it was sent
+                    assert_eq!(
+                        self.visibility,
+                        Visibility::Written,
+                        "got {end}, but only {durable} is durable"
+                    );
+                    state.stats.not_durable += 1;
+                }
+                // both only grow, so reading mem_low before and after shows on which side the
+                // reader really was. It counts as neither if it is not clear
+                let before = monitor.mem_low();
                 let readers = monitor.readers();
                 let reader = readers.iter().find(|r| r.name == UPLOADER).unwrap();
-                state.stats.cold += u64::from(reader.pos < mem_low);
+                state.stats.cold += u64::from(reader.pos < before);
+                state.stats.hot += u64::from(reader.pos >= monitor.mem_low());
                 state.stats.batches += 1;
 
                 let mut bytes = 0;
@@ -123,10 +144,14 @@ impl State<'_> {
     /// The next event. Uploads when it is time to while waiting.
     async fn next(&mut self) -> Option<Event> {
         if let Some((_, _, deadline)) = self.pending {
-            match timeout_at(deadline, self.sub.recv()).await {
-                Ok(event) => return event,
-                Err(_) => self.upload().await,
+            // `timeout_at` alone never times out while there is always something to receive
+            if Instant::now() < deadline
+                && let Ok(event) = timeout_at(deadline, self.sub.recv()).await
+            {
+                return event;
             }
+            self.stats.lingered += 1;
+            self.upload().await;
         }
         self.sub.recv().await
     }
@@ -149,6 +174,8 @@ impl State<'_> {
             Delay::Random(max) => {
                 Duration::from_micros(self.rng.range(0, max.as_micros() as usize) as u64)
             }
+            Delay::Stops { every, stop } if self.stats.uploads % every == every - 1 => stop,
+            Delay::Stops { .. } => Duration::ZERO,
         })
         .await;
         // only now: after a crash, what was not uploaded must come again

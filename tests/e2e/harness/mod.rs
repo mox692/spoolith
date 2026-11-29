@@ -62,6 +62,14 @@ pub const LARGE: Shape = Shape {
     runway_segments: 8,
 };
 
+/// Segments as large as in `LARGE`, but a disk small enough to lap many times.
+pub const BIG_SEGMENTS: Shape = Shape {
+    segment_size: 1 << 20,
+    memory_segments: 4,
+    disk_segments: 12,
+    runway_segments: 2,
+};
+
 impl Shape {
     pub fn config(&self, path: &Path) -> Config {
         let mut cfg = Config::new(path, self.disk_segments);

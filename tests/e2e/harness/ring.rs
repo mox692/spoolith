@@ -1,6 +1,7 @@
 //! Writes records like a user does: a producer thread sends them to the thread of the ring.
 
 use std::thread;
+use std::time::Duration;
 
 use spoolith::{AppendError, Config, Ring, RingHandle};
 use tokio::sync::{mpsc, oneshot};
@@ -48,17 +49,32 @@ pub enum Stop {
     Bytes(u64),
 }
 
+/// How fast the ring appends. It follows the position of the uploader's reader instead of a
+/// clock, so that slow machines get the same situation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pace {
+    /// As fast as it can.
+    Free,
+    /// Waits whenever it gets this far ahead of the reader.
+    Follow(u64),
+    /// As fast as it can until it has to wait for the reader. Then it lets the reader come this
+    /// close, and starts again.
+    Bursts(u64),
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     /// Appends that had to wait.
     pub full: u64,
     /// Those that waited for the uploader to read on.
     pub reader_waits: u64,
+    /// How often the uploader caught up after a burst.
+    pub catch_ups: u64,
 }
 
 /// Opens the ring, writes records until `stop`, and shuts it down.
 pub fn write(ctx: &Scenario, cfg: &Config, written: &mut Written, stop: Stop) -> Stats {
-    write_and_consume(ctx, cfg, written, stop, |_, _| ()).0
+    write_and_consume(ctx, cfg, written, stop, Pace::Free, |_, _| ()).0
 }
 
 /// Like `write`, with `consume` on another thread. Appends start once it has sent on the channel
@@ -68,6 +84,7 @@ pub fn write_and_consume<T: Send>(
     cfg: &Config,
     written: &mut Written,
     stop: Stop,
+    pace: Pace,
     consume: impl FnOnce(RingHandle, oneshot::Sender<()>) -> T + Send,
 ) -> (Stats, T) {
     let records = written.records;
@@ -103,7 +120,7 @@ pub fn write_and_consume<T: Send>(
                 let driver = spawn_local(driver.run());
                 // an error means that nothing reads, or that the consumer failed: see its join
                 let _ = ready_rx.await;
-                let stats = ingest(&ring, cfg, written, stop, rx).await;
+                let stats = ingest(&ring, cfg, written, stop, pace, rx).await;
                 ring.shutdown().await.unwrap();
                 driver.await.unwrap().unwrap();
                 stats
@@ -129,6 +146,7 @@ async fn ingest(
     cfg: &Config,
     written: &mut Written,
     stop: Stop,
+    pace: Pace,
     mut rx: mpsc::Receiver<Vec<u8>>,
 ) -> Stats {
     let limit = match stop {
@@ -139,6 +157,10 @@ async fn ingest(
     while ring.write_pos() < limit
         && let Some(payload) = rx.recv().await
     {
+        if let Pace::Follow(distance) = pace {
+            wait_for_uploader(ring, distance).await;
+        }
+        let mut waited = false;
         let mut res = ring.try_append(&payload);
         if res == Err(AppendError::Full) {
             stats.full += 1;
@@ -148,6 +170,7 @@ async fn ingest(
                 res = ring.try_append(&payload);
                 if res == Err(AppendError::Full) && uploader_blocks(ring, cfg) {
                     stats.reader_waits += 1;
+                    waited = true;
                 }
             }
             if res == Err(AppendError::Full) {
@@ -156,8 +179,25 @@ async fn ingest(
         }
         written.index.record(res.unwrap(), written.next_id);
         written.next_id += 1;
+        if let Pace::Bursts(distance) = pace
+            && waited
+        {
+            wait_for_uploader(ring, distance).await;
+            stats.catch_ups += 1;
+        }
     }
     stats
+}
+
+/// Waits until the uploader's reader is at most `distance` behind the writer.
+async fn wait_for_uploader(ring: &Ring, distance: u64) {
+    let monitor = ring.monitor();
+    // the readers are gone if the uploader failed
+    while let Some(r) = monitor.readers().iter().find(|r| r.name == UPLOADER)
+        && r.pos + distance < monitor.write_pos()
+    {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 }
 
 /// The uploader is so far behind that the writer cannot enter the next segment.
