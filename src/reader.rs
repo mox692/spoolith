@@ -40,11 +40,35 @@ pub enum ReaderKind {
     Blocking,
 }
 
+/// Where a lossy reader resumes after it lagged.
+///
+/// It loses about the same amount of records whatever the policy, as long as it reads slower
+/// than the writer writes: the policy only chooses which records are skipped (small gaps often,
+/// or large gaps rarely). Use a blocking reader to lose nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LagPolicy {
+    /// `slack_segments` segments after `tail` (at most `mem_low`), to keep as many old records
+    /// as possible. Not at `tail` itself: the writer soon overtakes the segments there, and a
+    /// reader reading them from disk would lag again before reading anything.
+    Oldest { slack_segments: u32 },
+    /// At `mem_low`: the records in memory, which need no reading from disk to catch up.
+    Hot,
+    /// At the write position: only records written from now on.
+    Latest,
+}
+
+impl Default for LagPolicy {
+    fn default() -> Self {
+        LagPolicy::Oldest { slack_segments: 32 }
+    }
+}
+
 /// Where a new reader starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StartAt {
-    /// The oldest readable record (`Ring::tail`). For a blocking reader, the oldest record in
-    /// the memory window (`Ring::mem_low`).
+    /// The oldest record a lossy reader can read: `cold_guard_segments` after `Ring::tail` (at
+    /// most `Ring::mem_low`). For a blocking reader, the oldest record in the memory window
+    /// (`Ring::mem_low`).
     Oldest,
     /// The write position: only records appended from now on.
     #[default]
@@ -59,6 +83,8 @@ pub struct ReaderOptions {
     pub kind: ReaderKind,
     pub visibility: Visibility,
     pub start: StartAt,
+    /// Where a lossy reader resumes after it lagged. Ignored for a blocking reader.
+    pub lag_policy: LagPolicy,
     /// Gives the reader a committed position that is persisted in the ring file
     /// (`Reader::commit_handle`). 1 to 32 bytes without NUL; at most 64 names per ring, and one
     /// live reader per name.
@@ -75,6 +101,7 @@ pub struct Reader {
     pos: Rc<Cell<u64>>,
     kind: ReaderKind,
     visibility: Visibility,
+    lag_policy: LagPolicy,
     /// The commit slot of a named reader.
     commit: Option<Claim>,
     /// While the reader is behind the memory window.
@@ -97,7 +124,7 @@ pub(crate) fn new_reader(inner: &Rc<Inner>, opts: ReaderOptions) -> io::Result<R
     let name = opts.name.as_deref().map(encode_name).transpose()?;
     // a blocking reader holds the writer at the memory window, so it must start inside it
     let oldest = match opts.kind {
-        ReaderKind::Lossy => core.tail(),
+        ReaderKind::Lossy => guard_end(inner).min(core.mem_low()),
         ReaderKind::Blocking => core.mem_low(),
     };
     let pos = match opts.start {
@@ -136,6 +163,7 @@ pub(crate) fn new_reader(inner: &Rc<Inner>, opts: ReaderOptions) -> io::Result<R
         pos,
         kind: opts.kind,
         visibility: opts.visibility,
+        lag_policy: opts.lag_policy,
         commit,
         cold: None,
     })
@@ -183,6 +211,10 @@ impl Reader {
         let start = self.pos.get();
         let (mut count, mut bytes) = (0, 0);
         while self.pos.get() < self.inner.core.mem_low() {
+            if count > 0 && self.lag_target().is_some() {
+                // the next call reports the skip
+                return Ok(count);
+            }
             match self.read_cold() {
                 Ok(Cold::Record { len, next }) => {
                     bytes += len;
@@ -232,6 +264,10 @@ impl Reader {
     /// the memory window, with records left on disk.
     pub async fn ready(&mut self) -> Result<(), ReadError> {
         let (pos, visibility) = (self.pos.get(), self.visibility);
+        if self.lag_target().is_some() {
+            // the next read returns Lagged
+            return Ok(());
+        }
         if self.is_cold(pos) {
             let cold = self.cold_cursor();
             return poll_fn(|cx| cold.poll_ready(pos, cx)).await;
@@ -306,6 +342,8 @@ impl Reader {
             ReaderKind::Lossy,
             "a blocking reader read from disk"
         );
+        // after stepping over a segment end, the next segment may be too close to tail
+        self.check_lag()?;
         let pos = self.pos.get();
         match self.cold_cursor().next(pos) {
             Err(e) => {
@@ -373,20 +411,51 @@ impl Reader {
         }
     }
 
-    /// A lossy reader behind `tail` skips to it, unless it is finishing a chunk it already read.
+    /// A lossy reader that has to skip ahead moves to the position of its `LagPolicy`.
     fn check_lag(&mut self) -> Result<(), ReadError> {
-        let tail = self.inner.core.tail();
+        let Some(target) = self.lag_target() else {
+            return Ok(());
+        };
         let pos = self.pos.get();
-        if pos < tail && !self.cold.as_ref().is_some_and(|c| c.holds(pos)) {
-            debug_assert_eq!(self.kind, ReaderKind::Lossy, "a blocking reader lagged");
-            self.cold = None;
-            self.set_pos(tail);
-            return Err(ReadError::Lagged {
-                skipped_bytes: tail - pos,
-            });
-        }
-        Ok(())
+        self.cold = None;
+        self.set_pos(target);
+        Err(ReadError::Lagged {
+            skipped_bytes: target - pos,
+        })
     }
+
+    /// Where the reader has to skip to, or None if it can read on. It lags when it is behind
+    /// `tail` (unless it is finishing a chunk it already read), or when it would have to start
+    /// reading a segment from disk within `cold_guard_segments` of `tail`.
+    fn lag_target(&self) -> Option<u64> {
+        let core = &self.inner.core;
+        let (pos, tail, mem_low) = (self.pos.get(), core.tail(), core.mem_low());
+        let cold = self.cold.as_ref();
+        let behind = pos < tail && !cold.is_some_and(|c| c.holds(pos));
+        let guarded = pos < mem_low
+            && pos < guard_end(&self.inner)
+            && !cold.is_some_and(|c| c.requested(pos));
+        if !behind && !guarded {
+            return None;
+        }
+        debug_assert_eq!(self.kind, ReaderKind::Lossy, "a blocking reader lagged");
+        let geo = core.geometry();
+        // past the guard too, or the reader would lag again at once
+        Some(match self.lag_policy {
+            LagPolicy::Oldest { slack_segments } => {
+                let slack = u64::from(slack_segments.max(self.inner.cold_guard_segments));
+                (tail + slack * geo.seg_size()).min(mem_low)
+            }
+            LagPolicy::Hot => mem_low,
+            LagPolicy::Latest => core.write_pos(),
+        })
+    }
+}
+
+/// The first position a lossy reader may read from disk.
+fn guard_end(inner: &Inner) -> u64 {
+    let core = &inner.core;
+    core.tail() + u64::from(inner.cold_guard_segments) * core.geometry().seg_size()
 }
 
 enum Cold {

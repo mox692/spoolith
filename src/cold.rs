@@ -97,6 +97,12 @@ impl ColdCursor {
         }
     }
 
+    /// The chunk of `pos` was requested already (it may not be read yet).
+    pub fn requested(&self, pos: u64) -> bool {
+        let seg = self.inner.core.geometry().seg_start(pos);
+        self.holds(pos) || self.inflight.front().is_some_and(|c| c.seg == seg)
+    }
+
     /// The cursor holds the chunk of `pos`, which can be read whatever `tail` is now.
     pub fn holds(&self, pos: u64) -> bool {
         let seg = self.inner.core.geometry().seg_start(pos);

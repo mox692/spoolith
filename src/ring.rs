@@ -180,6 +180,7 @@ pub(crate) struct Inner {
     /// open, and the reads requested before finish first.
     pub(crate) cold_reads: RefCell<Option<Box<dyn ColdReads>>>,
     pub(crate) cold_readahead: u32,
+    pub(crate) cold_guard_segments: u32,
     pub(crate) cold_max_inflight: u32,
     /// Reads from disk in flight (or completed but not yet parsed), over all readers.
     pub(crate) cold_inflight: Cell<u32>,
@@ -240,6 +241,7 @@ impl Ring {
             commit_wake: Arc::default(),
             cold_reads: RefCell::new(Some(cold_reads)),
             cold_readahead: cfg.cold_readahead,
+            cold_guard_segments: cfg.cold_guard_segments,
             cold_max_inflight: cfg.cold_max_inflight,
             cold_inflight: Cell::new(0),
             cold_waiters: WakerList::default(),
