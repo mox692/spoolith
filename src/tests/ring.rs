@@ -414,3 +414,58 @@ fn append_inside_read_hot_panics() {
         let _ = ring.read_hot(0, |_| ring.try_append(&[2; 10]));
     });
 }
+
+/// Every completed flush is counted once, with its size and one header
+#[cfg(feature = "metrics")]
+#[test]
+fn stats_count_flushes_and_stalls() {
+    let cfg = config(2, 3, 1);
+    let disk = new_disk(&cfg);
+    runtime().block_on(async {
+        let (ring, driver) = open(&cfg, &disk);
+        let driver = spawn_local(driver.run());
+        // with R = 1 every segment needs a flush, so appends stall
+        for i in 0..20 {
+            ring.append(&payload(i, MAX_PAYLOAD)).await.unwrap();
+        }
+        let before = ring.stats();
+        assert!(before.stalls > 0);
+        assert!(before.flushes > 0);
+        assert!(before.driver_wakeups > 0);
+
+        ring.shutdown().await.unwrap();
+        driver.await.unwrap().unwrap();
+        let s = ring.stats();
+        assert_eq!(s.flushed_bytes, ring.durable_pos());
+        assert_eq!(
+            s.header_bytes,
+            s.flushes * crate::header::HEADER_SIZE as u64
+        );
+        assert_eq!(s.flush_latency.count(), s.flushes);
+        assert_eq!(s.flush_size.count(), s.flushes);
+        assert_eq!(s.flush_failures, 0);
+        // shutdown flushed the rest and wrote the clean-shutdown header
+        let d = s.since(&before);
+        assert!(d.flushes > 0);
+        assert_eq!(d.flushed_bytes, ring.durable_pos() - before.flushed_bytes);
+    });
+}
+
+#[cfg(feature = "metrics")]
+#[test]
+fn stats_count_failed_flushes() {
+    let mut cfg = config(4, 11, 2);
+    cfg.flush_interval = Duration::from_millis(2);
+    let disk = new_disk(&cfg);
+    runtime().block_on(async {
+        let (ring, driver) = open(&cfg, &disk);
+        let _driver = spawn_local(driver.run());
+        ring.append(&[1; 1000]).await.unwrap();
+        disk.fail_next();
+        ring.flush().await.unwrap();
+        let s = ring.stats();
+        assert_eq!(s.flush_failures, 1);
+        assert_eq!(s.flushes, 1);
+        assert_eq!(s.flushed_bytes, 1008);
+    });
+}

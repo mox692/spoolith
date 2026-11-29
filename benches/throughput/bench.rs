@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use spoolith::{ChecksumMode, Config, Ring, SyncMode};
 use tokio::sync::mpsc;
 
+use crate::common::flush::FlushProbe;
 use crate::common::probe::{Probe, ProbeResult};
 use crate::common::ring::{self, ring_thread};
 use crate::common::{self, Metric};
@@ -50,6 +51,8 @@ struct Outcome {
     /// Appends that found the runway full and had to wait for the disk.
     stalls: u64,
     probe: ProbeResult,
+    /// Empty without the `metrics` feature.
+    flush: Vec<Metric>,
 }
 
 /// All cases, in table order.
@@ -153,6 +156,7 @@ impl common::Case for Case {
             Metric::new("stalls", "stalled", "count", 0, out.stalls as f64),
         ];
         metrics.extend(out.probe.metrics(out.appends));
+        metrics.extend(out.flush);
         Ok(metrics)
     }
 }
@@ -208,6 +212,7 @@ async fn direct(ring: Ring, payload: usize, duration: Duration) -> io::Result<Ou
     let mut stalls = 0u64;
     let first = ring.write_pos();
     let probe = Probe::start(&["ring", "ring-flush"], duration)?;
+    let flush = FlushProbe::start(&ring);
     let start = Instant::now();
     loop {
         for _ in 0..256 {
@@ -223,12 +228,14 @@ async fn direct(ring: Ring, payload: usize, duration: Duration) -> io::Result<Ou
         }
     }
     let elapsed = start.elapsed();
+    let flush = flush.finish(&ring, appends * payload.len() as u64);
     Ok(Outcome {
         appends,
         bytes: ring.write_pos() - first,
         elapsed,
         stalls,
         probe: probe.finish()?,
+        flush,
     })
 }
 
@@ -242,9 +249,11 @@ async fn channel(
 ) -> io::Result<Outcome> {
     let mut batch = Vec::with_capacity(512);
     let mut appends = 0u64;
+    let mut payload_bytes = 0u64;
     let mut stalls = 0u64;
     let first = ring.write_pos();
     let probe = Probe::start(&["ring", "ring-flush", "producer"], duration)?;
+    let flush = FlushProbe::start(&ring);
     let start = Instant::now();
     while rx.recv_many(&mut batch, 512).await > 0 {
         for p in batch.drain(..) {
@@ -253,9 +262,11 @@ async fn channel(
                 ring.append(&p).await.map_err(io::Error::other)?;
             }
             appends += 1;
+            payload_bytes += p.len() as u64;
         }
     }
     let elapsed = start.elapsed();
+    let flush = flush.finish(&ring, payload_bytes);
     let probe = probe.finish()?;
     let _ = release.send(());
     Ok(Outcome {
@@ -264,5 +275,6 @@ async fn channel(
         elapsed,
         stalls,
         probe,
+        flush,
     })
 }

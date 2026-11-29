@@ -26,6 +26,9 @@ use crate::core::{self, HotRead, RecoveryInfo, RingCore};
 use crate::frame::{FRAME_HDR, frame_len};
 use crate::io::thread::{FileStorage, ThreadBackend};
 use crate::io::{IoBackend, Storage};
+#[cfg(feature = "metrics")]
+use crate::stats::RingStats;
+use crate::stats::Stats;
 
 /// A handle to the ring. Cloning is cheap and all clones share one ring. !Send.
 ///
@@ -147,6 +150,7 @@ pub(crate) struct Inner {
     flush_target: Cell<u64>,
     /// Woken when a flush completes or the state changes.
     waiters: WakerList,
+    stats: Stats,
 }
 
 impl Ring {
@@ -181,6 +185,7 @@ impl Ring {
             driver_waker: Cell::new(None),
             flush_target: Cell::new(0),
             waiters: WakerList::default(),
+            stats: Stats::new(),
         });
         Ok((
             Ring {
@@ -231,11 +236,18 @@ impl Ring {
 
     /// Appends a record and returns its position. If the runway is full, waits for a flush.
     pub async fn append(&self, payload: &[u8]) -> Result<u64, AppendError> {
+        let mut stalled = None;
         loop {
             match self.try_append(payload) {
                 Err(AppendError::Full) => {}
-                res => return res,
+                res => {
+                    if let Some(t) = stalled {
+                        self.inner.stats.stall_done(t);
+                    }
+                    return res;
+                }
             }
+            stalled.get_or_insert_with(|| self.inner.stats.timer());
             let durable = self.inner.core.durable();
             Wait::new(self.inner.clone(), move |inner| {
                 (inner.core.durable() != durable || inner.state.get() != State::Open).then_some(())
@@ -325,6 +337,12 @@ impl Ring {
     pub fn recovery_info(&self) -> RecoveryInfo {
         self.inner.core.recovery_info()
     }
+
+    /// Flush and stall counters since the ring was opened. Needs the `metrics` feature.
+    #[cfg(feature = "metrics")]
+    pub fn stats(&self) -> RingStats {
+        self.inner.stats.snapshot()
+    }
 }
 
 impl Clone for Ring {
@@ -399,6 +417,8 @@ impl RingDriver {
             let backoff = retry_at.is_some_and(|t| now < t);
             if due && !backoff {
                 if let Some(job) = core.prepare_flush() {
+                    let start = core.durable();
+                    let timer = inner.stats.timer();
                     inner.kick_at.set(u64::MAX);
                     let done = inner
                         .backend
@@ -409,7 +429,12 @@ impl RingDriver {
                     let res = done
                         .await
                         .unwrap_or_else(|_| Err(io::Error::other("the I/O thread exited")));
-                    match core.complete_flush(res) {
+                    let res = core.complete_flush(res);
+                    match &res {
+                        Ok(head) => inner.stats.flush_done(head - start, timer),
+                        Err(_) => inner.stats.flush_failed(),
+                    }
+                    match res {
                         Ok(_) => {
                             retry_at = None;
                             // data appended during the flush arrived after `now`
@@ -450,6 +475,7 @@ impl RingDriver {
                 Poll::Pending
             })
             .await;
+            inner.stats.driver_woke();
         }
     }
 }

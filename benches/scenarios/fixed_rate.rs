@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use spoolith::Ring;
 use tokio::sync::mpsc;
 
+use crate::common::flush::FlushProbe;
 use crate::common::hist::{Hist, Unit};
 use crate::common::probe::{Probe, ProbeResult};
 use crate::common::ring::{self, ring_thread};
@@ -124,6 +125,7 @@ impl common::Case for Case {
             out.appends as f64 / out.elapsed.as_secs_f64(),
         )];
         metrics.extend(out.probe.metrics(out.appends));
+        metrics.extend(out.flush);
         metrics.push(
             Metric::new(
                 "batch_mean",
@@ -156,6 +158,7 @@ struct Outcome {
     latency: Hist,
     stall: Hist,
     probe: ProbeResult,
+    flush: Vec<Metric>,
 }
 
 fn run(cfg: spoolith::Config, rate: u64, duration: Duration) -> io::Result<Outcome> {
@@ -221,6 +224,7 @@ async fn ingest(
     let (mut batch_hist, mut latency, mut stall) = (Hist::new(), Hist::new(), Hist::new());
     let (mut appends, mut batches, mut stalls) = (0u64, 0u64, 0u64);
     let probe = Probe::start(&["ring", "ring-flush", "producer"], duration)?;
+    let flush = FlushProbe::start(&ring);
     let origin = Instant::now();
     go.send(origin).map_err(io::Error::other)?;
     while rx.recv_many(&mut batch, 512).await > 0 {
@@ -243,6 +247,7 @@ async fn ingest(
         batches += 1;
     }
     let elapsed = origin.elapsed();
+    let flush = flush.finish(&ring, appends * Frame::LEN as u64);
     let probe = probe.finish()?;
     let _ = release.send(());
     Ok(Outcome {
@@ -254,5 +259,6 @@ async fn ingest(
         latency,
         stall,
         probe,
+        flush,
     })
 }

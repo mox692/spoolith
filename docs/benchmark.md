@@ -85,30 +85,39 @@ required-features = ["metrics"]
 #[cfg(feature = "metrics")]
 pub struct RingStats {
     pub flushes: u64,
-    pub flushed_bytes: u64,      // データのみ
-    pub header_bytes: u64,       // write amplification の計算用
+    pub flushed_bytes: u64,      // durable になった ring のバイト数（frame と segment 末尾の padding）
+    pub header_bytes: u64,       // 完了した flush 1 回につきヘッダ 1 つ
     pub flush_failures: u64,
-    pub stalls: u64,
+    pub stalls: u64,             // runway を待った `Ring::append` の回数
     pub stall_nanos: u64,
     pub driver_wakeups: u64,
-    /// submit から complete までの時間の log2 histogram（固定長配列、alloc なし）
-    pub flush_latency: [u64; 40],
+    /// submit から complete までの時間（ns）
+    pub flush_latency: Log2Histogram,
+    /// 完了した flush 1 回あたりの ring のバイト数
+    pub flush_size: Log2Histogram,
 }
+
+/// 2 の冪のバケット（64 個）。固定長で alloc なし、精度は 2 倍以内
+pub struct Log2Histogram { pub buckets: [u64; 64] }
 
 #[cfg(feature = "metrics")]
 impl Ring { pub fn stats(&self) -> RingStats }
 ```
 
-- feature が無効なときは、計測用のフィールドも `Instant::now()` の呼び出しもコンパイルされない（本番のビルドにコストを一切残さない）。計測点は `#[cfg(feature = "metrics")]` を付けた小さな関数（`stats::on_flush_complete(..)` など）にまとめ、`core.rs` / `ring.rs` に cfg が散らばらないようにする。
-- feature が有効なときも、更新は **flush 1 回につき 1 回**（`prepare_flush` / `complete_flush` の中）と stall 時だけで、per-record の hot path には触れない。
-- ring thread 内の `Cell` で持つ。他 thread から読みたくなったら Step 4e の atomic mirror に載せる。
-- `metrics` を使うベンチ（F を含む `scenarios`）は `required-features` で指定する。`cargo bench --features metrics` で実行し、feature 無しの `cargo bench` では skip される。
-- 既存の `throughput` は feature 無しでも動くようにしておく（feature 有無で T の数値を比べれば、計測点のオーバーヘッドも確認できる）。
+- 計測窓の値は `RingStats::since`（2 つの snapshot の差）で取る。
+- feature が無効なときは、`Stats` は何もしない zero-sized type になる。呼び出し側（driver と `append`）は cfg 無しで呼べて、本番のビルドには計測用のフィールドも `Instant::now()` も残らない。cfg は `src/stats.rs` と、公開 API（`Ring::stats` と re-export）にだけ付ける。
+- feature が有効なときも、更新は **flush の完了・失敗、stall、driver の wake-up ごとに 1 回**だけで、per-record の hot path には触れない。
+- ring thread 内の `RefCell` で持ち、**Box に入れる**。inline で持つと約 1 KiB の histogram が ring の状態（`Inner`）の hot なフィールドを別の cache line に散らし、append 全体が 5〜7 % 遅くなった（Box にすると feature 無しと差が無くなった）。
+- 他 thread から読みたくなったら Step 4e の atomic mirror に載せる。
+- `metrics` を使うベンチ（F を含む `scenarios`）は `required-features` で指定する。`cargo bench --features metrics` で実行し、feature 無しの `cargo bench --bench scenarios` は cargo がエラーにする。
+- `throughput` は feature 無しでも動き、`--features metrics` を付けたときだけ F の指標を足す（feature 有無で T の数値を比べれば、計測点のオーバーヘッドも確認できる）。
 - CI の lint / test に `--features metrics` の組み合わせを足し、feature 有効時のビルドが壊れないようにする。
+- bench 側の指標（`benches/common/flush.rs`）: flush/s、flush の平均サイズ、flush サイズと flush latency の p50 / p99 / max（バケットの上限値なので 2 倍以内の精度）、write amplification、stall、driver の wake-up/s。
+- **write amplification** は「payload 1 B あたり ring に書いたバイト（frame のヘッダと padding）」×「(1 + ヘッダ / flush したバイト)」で求める。flush したバイトを payload で割るだけだと、計測窓の終わりにまだ flush されていない分だけ小さく見える（`flush_interval` が長いと 1 未満になる）ため。
 
 #### I/O
 
-- `/proc/self/io` の `write_bytes`（block 層に送られたバイト数）と `syscw` を前後で取る。`write_bytes / payload_bytes` が write amplification。
+- `/proc/self/io` の `write_bytes`（block 層に送られたバイト数）を前後で取り、`block_write_amplification`（payload 1 B あたり）として JSON にだけ出す。tmpfs では 0 になる。
 - fsync の回数は `RingStats::flushes`（1 flush = 1 fdatasync、`metrics` feature が要る）。
 
 ---
@@ -451,6 +460,9 @@ jobs:
   instructions:                   # L1
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write             # gh-pages への push（fork の PR では読み取り専用になる）
+      pull-requests: write        # comment-on-alert
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -460,9 +472,6 @@ jobs:
       - run: python3 scripts/bench/compare.py --iai-to-gab target/iai > gab.json
       - uses: benchmark-action/github-action-benchmark@v1
         with:
-    permissions:
-      contents: write             # gh-pages への push（fork の PR では読み取り専用になる）
-      pull-requests: write        # comment-on-alert
           tool: customSmallerIsBetter
           output-file-path: gab.json
           benchmark-data-dir-path: instructions          # gh-pages ブランチ上のディレクトリ（§5.2）
@@ -476,6 +485,9 @@ jobs:
   ab:                             # L2
     if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'bench')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write        # 結果のコメント
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
@@ -485,14 +497,13 @@ jobs:
       - run: gh pr comment ${{ github.event.number }} --body-file comment.md --edit-last || gh pr comment ${{ github.event.number }} --body-file comment.md
         env: { GH_TOKEN: "${{ github.token }}" }
 
-    permissions:
-      contents: read
-      pull-requests: write        # 結果のコメント
   full:                           # L3
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted, linux, bench]
     timeout-minutes: 90
     concurrency: { group: bench-full, cancel-in-progress: false }
+    permissions:
+      contents: write             # gh-pages への push
     steps:
       - uses: actions/checkout@v4
         with: { ref: "${{ inputs.ref || 'master' }}" }
@@ -503,8 +514,8 @@ jobs:
       # push には deploy key ではなく job の token を使う
       - if: ${{ !inputs.ref }}                 # 任意 ref の手動実行は記録しない
         run: scripts/bench/publish.sh result.json
-    permissions:
-      contents: write             # gh-pages への push
+        env:
+          BENCH_PUSH_URL: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
 ```
 
 - `schedule` の L3 は、master の HEAD が前回計測と同じなら最初の step で終える。
@@ -514,8 +525,6 @@ jobs:
 
 ## 6. 固定マシンの条件
 
-        env:
-          BENCH_PUSH_URL: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
 L3 の数値を信頼できるものにするための条件。`scripts/bench/run.sh` が実行前に確認し、満たさなければ警告を JSON の `env` に残す（重大なものは中止）。
 
 - **OS / FS**: Linux、ext4 または xfs（`noatime`）。ベンチ専用のパーティション（`/mnt/bench`）。tmpfs ではないこと。
