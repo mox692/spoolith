@@ -493,39 +493,54 @@ impl RingCore {
         })
     }
 
-    /// Shares the records from `pos` (`mem_low <= pos < end <= write`, a record boundary) that
-    /// are in its segment and before `end` (a record boundary), until their payloads add up to
-    /// at least `max_bytes`. Returns None for a segment-end marker.
+    /// Shares records from `pos` (`mem_low <= pos < end <= write`, a record boundary) that are in
+    /// its segment and before `end` (a record boundary), as in `record_run`. Returns None for a
+    /// segment-end marker.
     pub fn share_hot(
         &self,
         pos: u64,
         end: u64,
         max_bytes: usize,
     ) -> Result<Option<SharedSlice>, CorruptFrame> {
-        let seg_end = self.geo.seg_end(pos);
-        let end = end.min(seg_end);
-        let (mut next, mut bytes) = (pos, 0);
-        while next < end && (next == pos || bytes < max_bytes) {
-            match self.read_hot(next, <[u8]>::len) {
-                Ok(HotRead::Record { next: n, out }) => {
-                    bytes += out;
-                    next = n;
-                }
-                Ok(HotRead::SegmentEnd { .. }) => break,
-                Err(e) if next == pos => return Err(e),
-                // the next call reports it
-                Err(_) => break,
-            }
-        }
-        if next == pos {
+        assert!(
+            self.mem_low.get() <= pos && pos < end && end <= self.write.get(),
+            "[{pos}, {end}) is outside the hot range"
+        );
+        let off = self.geo.mem_off(pos);
+        let len = (end.min(self.geo.seg_end(pos)) - pos) as usize;
+        // SAFETY: the range is already written, and its slot is not reused while this borrows it:
+        // only an append on this thread does that.
+        let run = self.record_run(pos, unsafe { self.mem.slice(off, len) }, max_bytes)?;
+        if run == pos {
             return Ok(None);
         }
         let lease = Lease::new(&self.leases, self.geo.mem_slot(pos));
-        // SAFETY: [pos, next) was just read as whole record frames of the leased segment, all
+        // SAFETY: [pos, run) was just read as whole record frames of the leased segment, all
         // before write.
-        let slice =
-            unsafe { SharedSlice::new(self.mem.clone(), self.geo.mem_off(pos), pos, next, lease) };
+        let slice = unsafe { SharedSlice::hot(self.mem.clone(), off, pos, run, lease) };
         Ok(Some(slice))
+    }
+
+    /// The end of the records from `pos` until their payloads add up to at least `max_bytes` (at
+    /// least one record). Stops at a segment-end marker (right away if it is at `pos`), at the
+    /// end of `buf`, or before a corrupt frame that is not the first. `buf` holds the bytes from
+    /// `pos` to a record boundary or the end of its segment.
+    pub fn record_run(&self, pos: u64, buf: &[u8], max_bytes: usize) -> Result<u64, CorruptFrame> {
+        let end = pos + buf.len() as u64;
+        let (mut next, mut bytes) = (pos, 0);
+        while next < end && (next == pos || bytes < max_bytes) {
+            match self.decode_at(next, &buf[(next - pos) as usize..]) {
+                Ok(Some(payload)) => {
+                    bytes += payload.len();
+                    next += frame_len(payload.len());
+                }
+                Ok(None) => break,
+                Err(e) if next == pos => return Err(e),
+                // reading on from there reports it
+                Err(_) => break,
+            }
+        }
+        Ok(next)
     }
 
     /// Decodes the frame at `pos`; `buf` holds the bytes from `pos` to the end of its segment.

@@ -20,7 +20,9 @@ use crate::frame::{FRAME_HDR, frame_len};
 use tokio::sync::oneshot::error::TryRecvError;
 
 use crate::io::ReadDone;
+use crate::loom::sync::Arc;
 use crate::ring::{Inner, ReadError};
+use crate::shared::{ColdChunk, SharedSlice};
 
 /// Times a failed read from disk is requested again before the reader gets `ReadError::Io`.
 const COLD_READ_RETRIES: u32 = 2;
@@ -44,8 +46,8 @@ pub(crate) struct ColdCursor {
     inflight: VecDeque<Inflight>,
     /// The segment to request next.
     next_issue: u64,
-    /// The chunk being read.
-    current: Option<Chunk>,
+    /// The chunk being read. `SharedSlice`s can hold it too.
+    current: Option<Arc<ColdChunk>>,
     /// Registered in `cold_waiters` while waiting for room under `cold_max_inflight`.
     waiting: Option<usize>,
 }
@@ -61,11 +63,6 @@ struct Inflight {
 enum State {
     Pending(ReadDone),
     Done(io::Result<Box<[u8]>>),
-}
-
-struct Chunk {
-    seg: u64,
-    buf: Box<[u8]>,
 }
 
 /// Counts toward `cold_max_inflight` from the request until the chunk is taken or dropped.
@@ -117,7 +114,8 @@ impl ColdCursor {
         let geo = core.geometry();
         let seg = geo.seg_start(pos);
         if !self.holds(pos) {
-            self.recycle_current();
+            // returns its buffer to the pool, for the reads requested next
+            self.current = None;
             self.issue();
             if self.inflight.is_empty() {
                 return if inner.can_read_disk() {
@@ -135,7 +133,10 @@ impl ColdCursor {
             }
             let front = self.inflight.pop_front().expect("checked above");
             match front.state {
-                State::Done(Ok(buf)) => self.current = Some(Chunk { seg, buf }),
+                State::Done(Ok(buf)) => {
+                    let chunk = ColdChunk::new(seg, buf, &inner.cold_bufs);
+                    self.current = Some(Arc::new(chunk));
+                }
                 State::Done(Err(e)) => return Err(ReadError::Io { kind: e.kind() }),
                 State::Pending(_) => unreachable!("received above"),
             }
@@ -143,7 +144,7 @@ impl ColdCursor {
         }
         let chunk = self.current.as_ref().expect("held");
         let seg_end = seg + geo.seg_size();
-        let buf = &chunk.buf[(pos - seg) as usize..];
+        let buf = &chunk.bytes()[(pos - seg) as usize..];
         match core.decode_at(pos, buf) {
             Ok(Some(data)) => Ok(ColdRead::Record {
                 len: data.len(),
@@ -158,7 +159,21 @@ impl ColdCursor {
     pub fn payload(&self, pos: u64, len: usize) -> &[u8] {
         let chunk = self.current.as_ref().expect("a chunk is held");
         let off = (pos - chunk.seg + FRAME_HDR) as usize;
-        &chunk.buf[off..off + len]
+        &chunk.bytes()[off..off + len]
+    }
+
+    /// Shares records of the current chunk from the record at `pos`, as in
+    /// `RingCore::record_run`.
+    pub fn share(&self, pos: u64, max_bytes: usize) -> Result<SharedSlice, ReadError> {
+        let chunk = self.current.as_ref().expect("a chunk is held");
+        let buf = &chunk.bytes()[(pos - chunk.seg) as usize..];
+        let end = self
+            .inner
+            .core
+            .record_run(pos, buf, max_bytes)
+            .map_err(|_| ReadError::Corrupt { pos })?;
+        debug_assert!(end > pos, "not at a record");
+        Ok(SharedSlice::cold(chunk.clone(), pos, end))
     }
 
     /// Ready once `next(pos)` would not return `Pending`. `Err(Unreachable)` once the ring is
@@ -213,7 +228,7 @@ impl ColdCursor {
                 // the read threads are gone once the ring is closed: retrying would fail again
                 Err(_) if front.retries < COLD_READ_RETRIES && inner.can_read_disk() => {
                     front.retries += 1;
-                    let buf = inner.take_cold_buf();
+                    let buf = inner.cold_bufs.take();
                     let disk_off = inner.core.geometry().disk_off(front.seg);
                     front.state = State::Pending(inner.submit_cold_read(disk_off, buf));
                 }
@@ -237,7 +252,7 @@ impl ColdCursor {
             && inner.can_read_disk()
         {
             let seg = self.next_issue;
-            let rx = inner.submit_cold_read(geo.disk_off(seg), inner.take_cold_buf());
+            let rx = inner.submit_cold_read(geo.disk_off(seg), inner.cold_bufs.take());
             self.inflight.push_back(Inflight {
                 seg,
                 state: State::Pending(rx),
@@ -248,15 +263,6 @@ impl ColdCursor {
         }
         if !self.inflight.is_empty() {
             self.stop_waiting();
-        }
-    }
-
-    fn recycle_current(&mut self) {
-        if let Some(chunk) = self.current.take() {
-            let mut bufs = self.inner.cold_bufs.borrow_mut();
-            if bufs.len() < self.inner.cold_max_inflight as usize {
-                bufs.push(chunk.buf);
-            }
         }
     }
 
@@ -272,21 +278,11 @@ impl ColdCursor {
 
 impl Drop for ColdCursor {
     fn drop(&mut self) {
-        self.recycle_current();
         self.stop_waiting();
     }
 }
 
 impl Inner {
-    fn take_cold_buf(&self) -> Box<[u8]> {
-        // TODO: allocate the buffers aligned to the block size once reads use O_DIRECT, which
-        // requires it. Buffered reads do not care.
-        self.cold_bufs
-            .borrow_mut()
-            .pop()
-            .unwrap_or_else(|| vec![0; self.core.geometry().seg_size() as usize].into_boxed_slice())
-    }
-
     /// Until the ring is closed or failed. While it is closing, readers still read from disk, so
     /// that a shutdown waiting for them lets them catch up.
     pub(crate) fn can_read_disk(&self) -> bool {

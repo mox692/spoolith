@@ -9,7 +9,7 @@ use super::{MAX_PAYLOAD, Records, S, TEST_TIMEOUT, payload};
 use crate::config::Config;
 use crate::io::sim::SimDisk;
 use crate::reader::{Reader, ReaderOptions, StartAt, Visibility};
-use crate::ring::{AppendError, ReadError, Ring};
+use crate::ring::{AppendError, Ring};
 use crate::shared::SharedSlice;
 
 const SEG: u64 = S as u64;
@@ -280,20 +280,139 @@ fn slices_outlive_the_ring() {
         .unwrap();
 }
 
+/// Shares everything up to `end`, waiting for reads from disk
+async fn share_to(reader: &mut Reader, end: u64) -> Vec<SharedSlice> {
+    let mut out = Vec::new();
+    while reader.position() < end {
+        within_timeout(reader.ready()).await.unwrap();
+        while reader.position() < end
+            && let Some(slice) = reader.next_shared(usize::MAX).unwrap()
+        {
+            out.push(slice);
+        }
+    }
+    out
+}
+
+/// Behind the memory window, the records come from disk, then from memory. All slices can be held
+/// at once, and each holds the records of one segment
 #[test]
-fn behind_the_memory_window() {
+fn shares_from_disk_then_memory() {
+    let mut cfg = config(2, 16, 1);
+    cfg.cold_readahead = 2;
+    let disk = new_disk(&cfg);
+    with_ring(&cfg, &disk, async |ring| {
+        let mut oracle = Vec::new();
+        for _ in 0..16 {
+            // 2 per segment, then an end marker
+            append(ring, &mut oracle, 1500).await;
+        }
+        let mut reader = oldest(ring, Visibility::Written);
+        assert!(reader.position() < ring.mem_low());
+        let slices = share_to(&mut reader, ring.write_pos()).await;
+        assert_eq!(slices.len(), 8);
+        let got: Vec<Records> = slices.iter().map(contents).collect();
+        assert!(got.iter().all(|r| r.len() == 2));
+        assert_eq!(got.concat(), oracle);
+    });
+}
+
+/// `max_bytes` also applies to records read from disk, and slices and `read_with` can be mixed
+/// within a segment
+#[test]
+fn shares_part_of_a_segment_from_disk() {
     let cfg = config(2, 16, 1);
     let disk = new_disk(&cfg);
     with_ring(&cfg, &disk, async |ring| {
-        let mut reader = oldest(ring, Visibility::Written);
-        for _ in 0..4 {
-            append(ring, &mut Vec::new(), MAX_PAYLOAD).await;
+        let mut oracle = Vec::new();
+        for _ in 0..16 {
+            append(ring, &mut oracle, 900).await;
         }
+        let mut reader = oldest(ring, Visibility::Written);
+        while reader.position() == 0 {
+            within_timeout(reader.ready()).await.unwrap();
+            let first = reader.read_with(|r| (r.pos, r.data.to_vec())).unwrap();
+            assert!(first.is_none_or(|r| r == oracle[0]));
+        }
+        let second = reader.next_shared(0).unwrap().unwrap();
+        let rest = reader.next_shared(901).unwrap().unwrap();
+        assert_eq!(contents(&second), oracle[1..2]);
+        assert_eq!(contents(&rest), oracle[2..4]);
+        assert_eq!(rest.end_pos(), reader.position());
+        assert!(reader.position() < SEG);
+    });
+}
+
+/// Slices read from disk do not stop the writer. They stay intact on another thread, even when it
+/// has overwritten their records on disk
+#[test]
+fn slices_from_disk_do_not_stop_the_writer() {
+    let cfg = config(2, 7, 1);
+    let disk = new_disk(&cfg);
+    with_ring(&cfg, &disk, async |ring| {
+        let mut oracle = Vec::new();
+        for _ in 0..5 {
+            append(ring, &mut oracle, MAX_PAYLOAD).await;
+        }
+        let mut reader = oldest(ring, Visibility::Written);
         let mem_low = ring.mem_low();
-        assert!(mem_low > 0);
-        assert_eq!(
-            reader.next_shared(0).unwrap_err(),
-            ReadError::NotInMemory { mem_low }
-        );
+        let slices = share_to(&mut reader, mem_low).await;
+        assert!(slices.len() >= 2);
+        assert!(slices.iter().all(|s| s.end_pos() <= mem_low), "from disk");
+        let expected = oracle[..slices.len()].to_vec();
+        let end = slices.last().unwrap().end_pos();
+        drop(reader);
+        let mut more = Vec::new();
+        for _ in 0..20 {
+            within_timeout(append(ring, &mut more, MAX_PAYLOAD)).await;
+        }
+        assert!(ring.tail() > end + 7 * SEG, "lapped the disk");
+        std::thread::spawn(move || {
+            let got: Vec<Records> = slices.iter().map(contents).collect();
+            assert_eq!(got.concat(), expected);
+        })
+        .join()
+        .unwrap();
+    });
+}
+
+/// A buffer is reused only after its last slice is dropped, on any thread, and after the reader
+/// has left the segment
+#[test]
+fn buffers_return_with_the_last_slice() {
+    let mut cfg = config(2, 16, 1);
+    cfg.cold_readahead = 1;
+    let disk = new_disk(&cfg);
+    with_ring(&cfg, &disk, async |ring| {
+        let mut oracle = Vec::new();
+        for _ in 0..8 {
+            append(ring, &mut oracle, 2000).await;
+            append(ring, &mut oracle, 2000).await;
+        }
+        let pool = ring.inner.cold_bufs.clone();
+        let mut reader = oldest(ring, Visibility::Written);
+        let mut slices = Vec::new();
+        while slices.len() < 2 {
+            within_timeout(reader.ready()).await.unwrap();
+            slices.extend(reader.next_shared(0).unwrap());
+        }
+        // both are of the first segment
+        assert_eq!(slices[1].end_pos(), reader.position());
+        assert!(reader.position() < SEG);
+        // the chunk and the read-ahead are dropped, but the slices keep the first buffer
+        drop(reader);
+        let free = pool.free();
+        let last = slices.pop().unwrap();
+        drop(slices);
+        assert_eq!(pool.free(), free, "still used by a slice");
+
+        // more reads from disk do not touch it
+        let mut reader = oldest(ring, Visibility::Written);
+        share_to(&mut reader, ring.mem_low()).await;
+        assert_eq!(contents(&last), oracle[1..2]);
+        drop(reader);
+        let free = pool.free();
+        std::thread::spawn(move || drop(last)).join().unwrap();
+        assert_eq!(pool.free(), free + 1);
     });
 }
