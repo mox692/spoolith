@@ -142,6 +142,50 @@ fn writer_waits_for_slices_on_another_thread() {
     });
 }
 
+/// Other threads read slices while the writer laps the memory many times. For Miri and
+/// ThreadSanitizer, which report a read that is not ordered before the writer reuses the memory.
+///
+/// Only the leases may order them, or such a race is hidden. So each slice gets its own thread,
+/// joined only at the end, because a channel can also order a consumer before the writer. And
+/// the writer retries `try_append`, because waiting in `append` is ordered by the wakeup too. The
+/// consumers read late, so that the writer catches up with them.
+#[test]
+fn consumers_race_with_the_writer() {
+    // Miri runs the writer slowly, so the consumers have to wait longer for it to catch up
+    let (count, read_after) = if cfg!(miri) {
+        (12, Duration::from_millis(1000))
+    } else {
+        (400, Duration::from_millis(1))
+    };
+    let cfg = config(2, 11, 1);
+    let disk = new_disk(&cfg);
+    with_ring(&cfg, &disk, async |ring| {
+        let mut reader = oldest(ring, Visibility::Written);
+        let mut consumers = Vec::new();
+        for id in 0..count {
+            let p = payload(id, 2000 + id as usize % 1000);
+            let pos = within_timeout(async {
+                loop {
+                    match ring.try_append(&p) {
+                        Err(AppendError::Full) => yield_now().await,
+                        res => return res.unwrap(),
+                    }
+                }
+            })
+            .await;
+            let slice = reader.next_shared(usize::MAX).unwrap().unwrap();
+            consumers.push(std::thread::spawn(move || {
+                std::thread::sleep(read_after);
+                assert_eq!(contents(&slice), [(pos, p)]);
+            }));
+        }
+        assert!(ring.write_pos() > 2 * 2 * SEG, "lapped the memory");
+        for c in consumers {
+            c.join().unwrap();
+        }
+    });
+}
+
 /// Every task stalled on a lease is woken by its return, also if one that started to wait after
 /// it was cancelled. A lease on a slot the writer does not need yet makes no difference
 #[test]

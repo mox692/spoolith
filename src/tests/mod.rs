@@ -10,6 +10,8 @@ mod file_backend;
 mod lag_policy;
 #[cfg(loom)]
 mod loom_commit;
+#[cfg(loom)]
+mod loom_lease;
 mod monitor;
 mod reader;
 mod remote;
