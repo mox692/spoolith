@@ -153,6 +153,9 @@ pub(crate) struct Inner {
     /// Dropped (and the I/O thread joined) when the driver exits.
     backend: RefCell<Option<ThreadBackend>>,
     flush_interval: Duration,
+    shutdown_timeout: Duration,
+    /// While closing: the named readers are waited for until then.
+    close_deadline: Cell<Option<Instant>>,
     flush_threshold: u64,
     max_flush_retries: u32,
     state: Cell<State>,
@@ -177,8 +180,7 @@ pub(crate) struct Inner {
     pub(crate) commits: RefCell<Vec<CommitSlot>>,
     pub(crate) commit_wake: Arc<CommitWake>,
     control: mpsc::UnboundedSender<Subscribe>,
-    /// Closed (joined) when the driver exits; reading from disk stops when the ring stops being
-    /// open, and the reads requested before finish first.
+    /// Closed (joined) when the ring is closed or fails; the reads requested before finish first.
     pub(crate) cold_reads: RefCell<Option<Box<dyn ColdReads>>>,
     pub(crate) cold_readahead: u32,
     pub(crate) cold_guard_segments: u32,
@@ -225,6 +227,8 @@ impl Ring {
             core,
             backend: RefCell::new(Some(backend)),
             flush_interval: cfg.flush_interval,
+            shutdown_timeout: cfg.shutdown_timeout,
+            close_deadline: Cell::new(None),
             flush_threshold: cfg.flush_threshold,
             max_flush_retries: cfg.max_flush_retries,
             state: Cell::new(State::Open),
@@ -341,9 +345,14 @@ impl Ring {
         })
     }
 
-    /// Refuses further appends, flushes everything, and marks the file as cleanly shut down
-    /// (section 13). Resolves when the driver has finished and the I/O thread has exited. Reads
-    /// still work afterwards.
+    /// Refuses further appends, flushes everything, and marks the file as cleanly shut down.
+    /// Resolves when the driver has finished and the I/O threads have exited.
+    ///
+    /// Before the final header, it waits up to `Config::shutdown_timeout` for every live named
+    /// reader to commit every record (or to be dropped), and persists their commits with it, so
+    /// that they do not read records again after a restart. Meanwhile readers keep reading,
+    /// also from disk. Unnamed readers are not waited for. After the shutdown, readers still
+    /// read the memory window, but no longer read from disk.
     pub fn shutdown(&self) -> impl Future<Output = io::Result<()>> + 'static {
         self.inner.begin_close();
         Wait::new(self.inner.clone(), |inner| match inner.state.get() {
@@ -487,6 +496,19 @@ impl RingDriver {
                 _ => {}
             }
             let now = Instant::now();
+            // while closing, the final header waits for the named readers to commit everything
+            // (or for the deadline), so that their commits are persisted with it. Checked before
+            // the commits are copied into the header: commits only grow, so the header then has
+            // at least what was checked
+            let mut close_wait = None;
+            if state == State::Closing && !core.clean_requested() {
+                let close_at = inner.close_deadline.get().expect("closing");
+                if inner.commits_settled() || close_at <= now {
+                    core.request_clean_shutdown();
+                } else {
+                    close_wait = Some(close_at);
+                }
+            }
             if inner.refresh_commits() && commit_deadline.is_none() {
                 commit_deadline = Some(after(now, inner.flush_interval));
             }
@@ -496,7 +518,7 @@ impl RingDriver {
             } else if deadline.is_none() {
                 deadline = Some(after(now, inner.flush_interval));
             }
-            let due = state == State::Closing
+            let due = state == State::Closing && (pending > 0 || core.clean_requested())
                 || inner.flush_target.get() > core.durable()
                 || pending > 0
                     && (pending >= inner.flush_threshold || deadline.is_some_and(|d| d <= now))
@@ -540,7 +562,10 @@ impl RingDriver {
             let wake_at = if backoff {
                 retry_at
             } else {
-                [deadline, commit_deadline].into_iter().flatten().min()
+                [deadline, commit_deadline, close_wait]
+                    .into_iter()
+                    .flatten()
+                    .min()
             };
             inner.kick_at.set(match (backoff, pending) {
                 (true, _) => u64::MAX,
@@ -644,7 +669,9 @@ impl Inner {
         if self.state.get() == State::Open {
             self.state.set(State::Closing);
             self.refresh_blocked();
-            self.core.request_clean_shutdown();
+            // the driver requests the CLEAN_SHUTDOWN header once the named readers are done
+            self.close_deadline
+                .set(Some(after(Instant::now(), self.shutdown_timeout)));
             self.kick();
             self.wake_state_change();
         }

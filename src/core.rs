@@ -347,6 +347,10 @@ impl RingCore {
         self.clean_requested.set(true);
     }
 
+    pub fn clean_requested(&self) -> bool {
+        self.clean_requested.get()
+    }
+
     /// The CLEAN_SHUTDOWN header is durable.
     pub fn clean_shutdown_written(&self) -> bool {
         self.clean_written.get()

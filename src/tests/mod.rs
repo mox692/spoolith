@@ -12,6 +12,7 @@ mod monitor;
 mod reader;
 mod remote;
 mod ring;
+mod shutdown;
 
 use std::io;
 

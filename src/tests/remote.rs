@@ -233,16 +233,19 @@ fn subscribe_fails_after_the_driver_stops() {
     assert_eq!(err.kind(), io::ErrorKind::NotConnected);
 }
 
-/// A subscription behind the memory window gets what was read from disk before the shutdown,
-/// then `Event::Error(Unreachable)`: it must not end quietly, which would mean that every record
-/// was delivered
+/// An unnamed subscription behind the memory window is not waited for at shutdown: it gets
+/// what was read from disk before the read threads closed, then `Event::Error(Unreachable)`. It
+/// must not end quietly, which would mean that every record was delivered
 #[test]
 fn lagging_subscription_reports_unreachable_at_shutdown() {
-    let cfg = config(2, 16, 1);
+    let mut cfg = config(2, 16, 1);
+    // reads only one segment ahead, so that most are still to be requested when the read
+    // threads close
+    cfg.cold_readahead = 1;
     let disk = new_disk(&cfg);
     with_ring(&cfg, &disk, async |ring| {
         let mut oracle = Vec::new();
-        for i in 0..8 {
+        for i in 0..12 {
             let p = payload(i, MAX_PAYLOAD);
             oracle.push((ring.append(&p).await.unwrap(), p));
         }
