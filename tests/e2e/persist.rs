@@ -4,9 +4,14 @@
 //!  producer ──channel──▶ ring thread ──▶ flush thread ──▶ file ──▶ opened again and checked
 //! ```
 
+use std::time::Duration;
+
+use spoolith::{ChecksumMode, Config, SyncMode};
+
 use crate::harness::disk::verify_disk;
 use crate::harness::record::{Lengths, Records};
 use crate::harness::ring::{Stop, Written, write};
+use crate::harness::watchdog::Scenario;
 use crate::harness::{LARGE, MEDIUM, ODD, SMALL, Shape, TINY, watchdog};
 
 const MIB: u64 = 1 << 20;
@@ -106,49 +111,108 @@ fn write_once_large() {
 }
 
 /// Writes less than a lap, opens the file again and checks all of it, and goes on in the same
-/// file. Over many laps, every record is checked on disk before it is overwritten.
-fn generations(shape: Shape) {
-    const LAPS: u64 = 10;
+/// file. Over at least `laps` laps, every record is checked on disk before it is overwritten.
+fn generations(ctx: &Scenario, shape: Shape, cfg: &Config, lengths: Lengths, laps: u64) {
+    let seg = u64::from(shape.segment_size);
+    let history = shape.history_segments() * seg;
+    let seed = ctx.seed;
+    let mut written = Written::new(Records { seed, lengths }, shape.segment_size);
+    let mut generation = 0;
+    while written.end < laps * shape.disk_bytes() {
+        ctx.stage(format!("{shape:?} {lengths:?}: generation {generation}"));
+        let (start, first_id) = (written.end, written.next_id);
+        // the last record and the padding before it take less than 2 segments
+        write(ctx, cfg, &mut written, Stop::Bytes(history - 2 * seg));
+        assert!(written.end - start < history && written.next_id > first_id);
+        let verified = verify_disk(ctx, cfg, &written).unwrap();
+        assert!(
+            verified.tail <= start && verified.first_id <= first_id,
+            "from {start} (record {first_id}): not all is left: {verified:?}"
+        );
+        assert!(verified.cold > 0);
+        generation += 1;
+    }
+    assert!(generation >= laps);
+    println!("{generation} generations, {} records", written.next_id);
+    std::fs::remove_file(&cfg.path).unwrap();
+}
+
+/// `generations` with every kind of length, after `change` to the config.
+fn generations_of_each_length(shape: Shape, change: fn(&mut Config)) {
     watchdog::run(move |ctx| {
-        let seg = u64::from(shape.segment_size);
-        let history = shape.history_segments() * seg;
         for (i, lengths) in lengths(shape).into_iter().enumerate() {
-            let seed = ctx.seed;
-            let cfg = shape.config(&ctx.path(&format!("generations-{i}")));
-            let mut written = Written::new(Records { seed, lengths }, shape.segment_size);
-            let mut generation = 0;
-            while written.end < LAPS * shape.disk_bytes() {
-                ctx.stage(format!("{shape:?} {lengths:?}: generation {generation}"));
-                let (start, first_id) = (written.end, written.next_id);
-                // the last record and the padding before it take less than 2 segments
-                write(ctx, &cfg, &mut written, Stop::Bytes(history - 2 * seg));
-                assert!(written.end - start < history && written.next_id > first_id);
-                let verified = verify_disk(ctx, &cfg, &written).unwrap();
-                assert!(
-                    verified.tail <= start && verified.first_id <= first_id,
-                    "from {start} (record {first_id}): not all is left: {verified:?}"
-                );
-                assert!(verified.cold > 0);
-                generation += 1;
-            }
-            assert!(generation >= LAPS);
-            println!("{generation} generations, {} records", written.next_id);
-            std::fs::remove_file(&cfg.path).unwrap();
+            let mut cfg = shape.config(&ctx.path(&format!("generations-{i}")));
+            change(&mut cfg);
+            generations(ctx, shape, &cfg, lengths, 10);
         }
     });
 }
 
 #[test]
 fn generations_small() {
-    generations(SMALL);
+    generations_of_each_length(SMALL, |_| {});
 }
 
 #[test]
 fn generations_odd() {
-    generations(ODD);
+    generations_of_each_length(ODD, |_| {});
 }
 
 #[test]
 fn generations_medium() {
-    generations(MEDIUM);
+    generations_of_each_length(MEDIUM, |_| {});
+}
+
+/// When a flush starts and how much it writes: as soon as there is data, once there is enough, or
+/// only after `flush_interval` or when the runway is full. Flushes of the whole runway can wrap
+/// both the memory and the disk
+#[test]
+fn flush_settings() {
+    watchdog::run(|ctx| {
+        for shape in [SMALL, ODD] {
+            let seg = u64::from(shape.segment_size);
+            let runway = u64::from(shape.runway_segments) * seg;
+            let mut n = 0;
+            for max_flush_bytes in [seg, runway] {
+                for flush_threshold in [0, max_flush_bytes, u64::MAX] {
+                    for flush_interval in [1, 50].map(Duration::from_millis) {
+                        let mut cfg = shape.config(&ctx.path("flush"));
+                        cfg.max_flush_bytes = max_flush_bytes;
+                        cfg.flush_threshold = flush_threshold;
+                        cfg.flush_interval = flush_interval;
+                        // the two kinds with which segments end in different ways
+                        for lengths in &lengths(shape)[1..] {
+                            generations(ctx, shape, &cfg, *lengths, 3);
+                        }
+                        n += 1;
+                    }
+                }
+            }
+            assert_eq!(n, 12);
+        }
+    });
+}
+
+#[test]
+fn checksums_small() {
+    generations_of_each_length(SMALL, |cfg| cfg.checksum = ChecksumMode::PerRecord);
+}
+
+#[test]
+fn checksums_medium() {
+    generations_of_each_length(MEDIUM, |cfg| cfg.checksum = ChecksumMode::PerRecord);
+}
+
+/// Syncing takes longer than writing, so more is appended during each flush. Only a little data:
+/// on macOS, each sync flushes the cache of the drive
+#[test]
+fn synced() {
+    watchdog::run(|ctx| {
+        for (shape, laps) in [(MEDIUM, 2), (LARGE, 1)] {
+            let mut cfg = shape.config(&ctx.path("synced"));
+            cfg.sync = SyncMode::Data;
+            let lengths = Lengths::Uniform { min: 16, max: 1000 };
+            generations(ctx, shape, &cfg, lengths, laps);
+        }
+    });
 }
