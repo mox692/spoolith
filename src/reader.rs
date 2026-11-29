@@ -48,9 +48,12 @@ pub enum ReaderKind {
 /// or large gaps rarely). Use a blocking reader to lose nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LagPolicy {
-    /// `slack_segments` segments after `tail` (at most `mem_low`), to keep as many old records
-    /// as possible. Not at `tail` itself: the writer soon overtakes the segments there, and a
-    /// reader reading them from disk would lag again before reading anything.
+    /// Where `tail` will be once the writer has moved on by `slack_segments` (or
+    /// `Config::cold_guard_segments` if larger), at most `mem_low`. This keeps as many old
+    /// records as possible. Not at `tail` itself: the writer soon overtakes the segments there,
+    /// and a reader reading them from disk would lag again before reading anything.
+    ///
+    /// Once the writer has lapped the disk, this is that many segments after `tail`.
     Oldest { slack_segments: u32 },
     /// At `mem_low`: the records in memory, which need no reading from disk to catch up.
     Hot,
@@ -67,8 +70,9 @@ impl Default for LagPolicy {
 /// Where a new reader starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StartAt {
-    /// The oldest record a lossy reader can read: `cold_guard_segments` after `Ring::tail` (at
-    /// most `Ring::mem_low`). For a blocking reader, `Ring::tail`.
+    /// The oldest record the reader can read: for a lossy reader, the first one after the
+    /// segments kept off by `Config::cold_guard_segments` (at most `Ring::mem_low`). For a
+    /// blocking reader, `Ring::tail`.
     Oldest,
     /// The write position: only records appended from now on.
     #[default]
@@ -463,7 +467,7 @@ impl Reader {
 
     /// Where the reader has to skip to, or None if it can read on. It lags when it is behind
     /// `tail` (unless it is finishing a chunk it already read), or when it would have to start
-    /// reading a segment from disk within `cold_guard_segments` of `tail`.
+    /// reading a segment from disk that `tail` passes within `cold_guard_segments` segments.
     fn lag_target(&self) -> Option<u64> {
         let core = &self.inner.core;
         let (pos, tail, mem_low) = (self.pos.get(), core.tail(), core.mem_low());
@@ -480,12 +484,11 @@ impl Reader {
         if !behind && !guarded {
             return None;
         }
-        let geo = core.geometry();
         // past the guard too, or the reader would lag again at once
         Some(match self.lag_policy {
             LagPolicy::Oldest { slack_segments } => {
                 let slack = u64::from(slack_segments.max(self.inner.cold_guard_segments));
-                (tail + slack * geo.seg_size()).min(mem_low)
+                core.tail_after(slack).min(mem_low)
             }
             LagPolicy::Hot => mem_low,
             LagPolicy::Latest => core.write_pos(),
@@ -493,10 +496,10 @@ impl Reader {
     }
 }
 
-/// The first position a lossy reader may read from disk.
+/// The first position a lossy reader may read from disk. Not a fixed distance from `tail`: while
+/// tail does not move yet (before the first lap), the writer is not about to overtake it.
 fn guard_end(inner: &Inner) -> u64 {
-    let core = &inner.core;
-    core.tail() + u64::from(inner.cold_guard_segments) * core.geometry().seg_size()
+    inner.core.tail_after(u64::from(inner.cold_guard_segments))
 }
 
 enum Cold {

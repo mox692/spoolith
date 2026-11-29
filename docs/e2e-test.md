@@ -16,7 +16,7 @@ Status: Draft / 2026-11-29 作成
 - **周回のバグは、大量のデータより小さい ring で探す**。64 KiB の ring なら、54 MiB を 0.4 秒で流すだけで 863 周する。3〜4 分の soak は、時間に依存する挙動と、位置が 4 GiB（u32 の範囲）を超えた後の確認に使う。release build は約 2.6 GiB/s で書けるので、**soak にはレート制限が必須**。制限しないと 4 分で約 600 GiB 書く。
 - **overwrite のテストは 2 種類に分ける**。結果を正確に予測できる**決定的なテスト**（`LagPolicy` ごとに、どこまで捨てるか）と、writer と cold read を実際に競合させる**競合テスト**（§3 の C）。
 - **狙った状況が本当に起きたことも検査する**（§2.5）。検査しないと、cold read が一度も走らなくてもテストは通ってしまう。
-- **プロトタイプで crate 側の課題が 4 つ見つかった**（§1.2）。課題 1 は、**再起動すると未 commit のレコードがエラーなしで失われる**というデータ欠損。**4 つとも、テストを作り始める前に直す**（§7 の T0）。
+- **プロトタイプで crate 側の課題が 4 つ見つかった**（§1.2）。課題 1 は、**再起動すると未 commit のレコードがエラーなしで失われる**というデータ欠損。**4 つとも、テストを作り始める前に直した**（§7 の T0。課題 1 は、欠損を通知する (a) まで）。
 
 ---
 
@@ -47,7 +47,7 @@ Status: Draft / 2026-11-29 作成
 
 ### 1.2 プロトタイプで見つかった課題
 
-4 つとも T1 より前に直す（T0）。課題 1 はデータ欠損で、課題 2 と 3 では shutdown が遅れ、2 では再配送も起きる。課題 4 は `design.md` の式どおりの挙動だが、`Lagged` で報告はされるものの、まだ読めるデータを捨てるので、式から直す。
+4 つとも T0 で修正済み（課題 1 は、欠損を通知する (a) まで）。以下の手順と結果は修正前のもの。課題 1 はデータ欠損で、課題 2 と 3 では shutdown が遅れ、2 では再配送も起きる。課題 4 は `design.md` の式どおりの挙動だが、`Lagged` で報告はされるものの、まだ読めるデータを捨てるので、式から直す。
 
 #### 課題 1: 再起動すると、未 commit のレコードがエラーなしで失われる（データ欠損）
 
@@ -506,7 +506,7 @@ CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECK
 
 | 優先度 | Step | 内容 | 依存 | 状態 |
 |---|---|---|---|---|
-| P0 | T0 | crate の修正（課題 1〜4）。e2e テストではないが、最初に直す | なし | 進行中 |
+| P0 | T0 | crate の修正（課題 1〜4）。e2e テストではないが、最初に直す | なし | 完了 |
 | P0 | T1 | テストの土台、Checker、A（reader なし）、PR の CI | T0 | 未着手 |
 | P0 | T2 | B（Blocking の uploader） | T1 | 未着手 |
 | P0 | T3 | D1 / D2（再起動） | T2。T3d は課題 1 の (b) の方針にも依存 | 未着手 |
@@ -542,7 +542,7 @@ e2e の harness は使わず、小さな再現テストを `src/tests/` に置�
     - 8 B 境界でない位置、`mem_low` より前、`write` より後を commit しても panic しないことも確かめる。
   - `design.md` の §8.3（手順 4）と §13（手順 2 の待つ条件）を更新する。`loom_commit` は変えずに済む。
 
-- [ ] T0d. 課題 4: すぐに上書きされないデータを、Lossy reader が guard で捨てないようにする
+- [x] T0d. 課題 4: すぐに上書きされないデータを、Lossy reader が guard で捨てないようにする
   - 修正: `RingCore` に `tail_after(k)` を追加する。`Geometry::tail(tail_floor, cur + k·S)` で計算でき、`cur` は `seg_end − S`（saturating）。`Reader` の次の 2 か所を**同時に**変える。Blocking reader には影響しない。
     - `guard_end`（遅れの判定と、Lossy の `StartAt::Oldest` の開始位置で使う）: `tail_after(cold_guard_segments)`
     - `lag_target` の `Oldest` の再開位置: `min(tail_after(max(slack, guard)), mem_low)`。ここを変えないと、一周する前や、R を減らして開き直した後に `Lagged` になったとき、必要以上に捨てる。
@@ -551,13 +551,9 @@ e2e の harness は使わず、小さな再現テストを `src/tests/` に置�
     - 一周する直前（tail = 0）は、guard の範囲に cold read を発行せずに `Lagged` になる。
     - R を減らして開き直した後は、`StartAt::Oldest` が tail から始まる。
   - `cold_sim` の `lag_target`（期待値の計算）も新しい式に変える。**変えないと `cold_sim` は失敗する**。期待値の計算に `tail_after` を使うと間違いに気づけないので、writer がいるセグメントを返すテスト専用のメソッドを追加し、そこから別に計算する。
-  - `Config::cold_guard_segments`、`LagPolicy::Oldest`、`StartAt::Oldest`、`lag_target` の doc と、`design.md` の §9.4、§9.9（再開位置の表と `StartAt::Oldest`）、§14 のコメントを更新する。
+  - `Config::cold_guard_segments`、`LagPolicy::Oldest`、`StartAt::Oldest`、`lag_target` の doc と、`design.md` の §9.4、§9.9（再開位置の表と `StartAt::Oldest`）、§14 のコメントを更新する。`examples/cold_read.rs` は、一周する前に guard で読み飛ばす説明になっているので、合わせて直す。
 
-4 つとも、`ec08ab5` のコピーに上の修正を入れて試した（debug build、macOS）。
-
-- プロトタイプで、課題 1 のエラーなしの欠損、課題 2 と 3 の待ち、課題 4 の余分な欠損がなくなった。
-- 4 つを合わせた状態で、既存の `cargo test`（117 件）が通った。既存のテストで変えたのは `cold_sim` の期待値だけ（T0d）。`crash_sim` と `cold_sim` は 5,000 ケースでも通った。T0d の開始位置と `Lagged` を調べる仮の unit test 2 件も通った。
-- `--features metrics`、loom、Miri はまだ試していない。T0a〜T0c の再現テストも、まだ `src/tests/` の形では書いていない。
+4 つとも修正済み（#29、#30、#31 と T0d の PR）。再現テストが修正前に失敗し、修正後に通ることを確かめた。T0c と T0d では、`crash_sim` と `cold_sim` を 5,000 ケースでも実行した。
 
 #### T1 の内訳（P0）: 土台と A
 

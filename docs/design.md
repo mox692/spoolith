@@ -8,6 +8,7 @@ Status: Draft / 2026-10-31 作成、2026-11-29 改訂
 - 2026-11-01: ディスク上の ring（最大 256 GB 程度）はメモリに乗らない前提に変更した。メモリは直近の window だけを持ち、遅れた reader はディスクから読む（cold read、§9.4）。Linux 向けの I/O 最適化（sync_file_range / O_DIRECT / io_uring）を §12 に追加した。確認が取れた前提は §1.2 にまとめた。
 - 2026-11-28: Lossy reader が Lagged になった後の再開位置を `LagPolicy` で選べるようにした。デフォルトは `tail` ちょうどではなく、slack だけ先の位置とする。tail 付近の cold read が I6 の検査に落ち続けて空回りするのを防ぐため（§9.9）。
 - 2026-11-29: loom の導入と commit 通知の検証を、Step 6 の前に行う独立した項目にした（§16.2 の L1）。commit 通知で wake を取りこぼす bug を loom で確認し、修正した（§9.8）。あわせて、Step 4 と Step 5 の実装に合わせて古い記述を直した。
+- 2026-11-30: guard の終端と `LagPolicy::Oldest` の再開位置を、tail からの固定距離ではなく「writer があと k セグメント進んだときの tail」（`tail_after(k)`）で決めるようにした。一周する前は tail が動かないのに、まだ上書きされないデータまで捨てていたため（§9.4、§9.9）。
 
 ---
 
@@ -658,7 +659,7 @@ pub struct Reader {                  // !Send（ring thread 専用）
 
 - reader ごとに `cold_readahead` 個の chunk を in-flight にしておく。シーケンシャルに読むので、ディスクの帯域を出しやすい。
 - 発行してよいのは、発行時点で `mem_low` より前にあるセグメントだけ。`mem_low` は単調増加するので、発行したセグメントは完了まで「完結していて durable」なままになる。`mem_low` 以降はメモリから読めるので、cold read する必要もない。
-- Lossy reader では、発行の時点で `seg_start(c) < tail + cold_guard_segments·S` のセグメント c は発行しない。完了までに tail に追い越されて捨てることになりやすいため。代わりにその時点で `Lagged` として扱い、`LagPolicy` の位置へ進める（§9.9）。Blocking reader には適用しない（I3 により tail が追い越さない）。
+- Lossy reader では、発行の時点で `seg_start(c) < tail_after(cold_guard_segments)` のセグメント c は発行しない。`tail_after(k) = max(tail_floor, writer がいるセグメントの先頭 + k·S − H·S)`（saturating）は、writer があと k セグメント進んだときの tail。一周した後は `tail + k·S` と同じ。一周する前や、R を減らして開き直した直後は tail がまだ動かないので、それより小さく、tail が動く前に 1 セグメントずつ広がる。完了までに tail に追い越されて捨てることになりやすいため。代わりにその時点で `Lagged` として扱い、`LagPolicy` の位置へ進める（§9.9）。Blocking reader には適用しない（I3 により tail が追い越さない）。
 - 全体の同時 in-flight 数は `cold_max_inflight` で抑え、flush の帯域を食いつぶさないようにする。空きを待つ reader がいる間は、in-flight の chunk を持つ reader は追加で発行しない（空いた枠をすぐ埋めて、待っている reader を飢えさせないため）。
 - 同じセグメントを複数の reader が cold read する場合は、`ColdCache`（セグメント → `Weak<ColdChunk>`）で読んだ結果を共有できる（option）。
 
@@ -870,13 +871,13 @@ pub enum LagPolicy {
 
 | policy | 再開位置 | gap の形 | 向いている用途 |
 |---|---|---|---|
-| `Oldest { slack_segments }`（デフォルト） | `min(tail + max(slack_segments, cold_guard_segments)·S, mem_low)` | 中程度の gap がときどき出る | アーカイブ、外部への upload など、残せるデータをできるだけ残したい場合 |
+| `Oldest { slack_segments }`（デフォルト） | `min(tail_after(max(slack_segments, cold_guard_segments)), mem_low)`（`tail_after` は §9.4。一周した後は tail からの距離になる） | 中程度の gap がときどき出る | アーカイブ、外部への upload など、残せるデータをできるだけ残したい場合 |
 | `Hot` | `mem_low` | 約 `H·S` の gap がまれに出る | ボトルネックが cold read の帯域にある場合。hot read は disk I/O が無いので、追いつける可能性がある |
 | `Latest` | `write` | 一周分すべて | 監視など、鮮度が重要な場合 |
 
 - `Oldest` の slack の目安: `slack_segments·S ≫ cold read の所要時間（p99）× W + cold_readahead·S`。slack を大きくすると、再開から次の Lagged までの時間（約 `slack_segments·S / (W − Rd)`）が延びる。その代わり、1 回の gap が大きくなる。
 - `Hot` / `Latest` は、ボトルネックが下流（`Rd` そのもの）にある場合は効果がない。再び遅れていき、約 `H·S / (W − Rd)` ごとに一周分近くを一度に捨てることになる。
-- Lossy reader の `StartAt::Oldest` も、作成直後に Lagged にならないように `min(tail + cold_guard_segments·S, mem_low)` から始める。Blocking reader は `tail` から始める。
+- Lossy reader の `StartAt::Oldest` も、作成直後に Lagged にならないように `min(tail_after(cold_guard_segments), mem_low)` から始める。Blocking reader は `tail` から始める。
 
 ---
 
@@ -1166,7 +1167,7 @@ pub struct Config {
     pub cold_chunk: u32,              // 未実装（今は S 固定）。cold read の単位
     pub cold_readahead: u32,          // reader ごとの先読み数。例 4
     pub cold_max_inflight: u32,       // 全体の cold read の同時 in-flight 数。例 16
-    pub cold_guard_segments: u32,     // tail からこのセグメント数以内は cold read を発行しない（§9.4）。例 cold_readahead + 1
+    pub cold_guard_segments: u32,     // writer があとこのセグメント数進むと tail が越える範囲には、cold read を発行しない（§9.4）。例 cold_readahead + 1
     pub shutdown_timeout: Duration,   // shutdown で名前付き reader の commit を待つ上限（§13）。例 5 秒。0 なら待たない
     pub warm_segments: u32,           // 起動時にメモリへ読み込む直前のセグメント数。例 0
 }

@@ -270,7 +270,10 @@ impl Sim {
         match self.policy {
             LagPolicy::Oldest { slack_segments } => {
                 let slack = slack_segments.max(self.cfg.cold_guard_segments);
-                (tail + u64::from(slack) * s).min(mem_low)
+                // computed without `tail_after`, which this checks
+                let history = u64::from(self.cfg.disk_segments - 1 - self.cfg.runway_segments) * s;
+                let writer = self.ring.inner.core.writer_seg() + u64::from(slack) * s;
+                tail.max(writer.saturating_sub(history)).min(mem_low)
             }
             LagPolicy::Hot => mem_low,
             LagPolicy::Latest => self.ring.write_pos(),
