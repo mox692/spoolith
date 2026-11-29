@@ -244,6 +244,67 @@ fn commit_older_than_memory_window() {
     });
 }
 
+/// A blocking reader holds the writer back by what it has read, not by what it has committed, so
+/// tail can pass its commit. After a restart, it must not resume at tail as if nothing was lost.
+/// It can go on from the oldest record under the same name
+#[test]
+fn restart_after_tail_passed_the_commit() {
+    for power_loss in [false, true] {
+        let cfg = commit_config();
+        let disk = new_disk(&cfg);
+        let mut oracle = Vec::new();
+        let crashed = with_ring(&cfg, &disk, async |ring| {
+            let mut reader = ring.reader(blocking_named("r")).unwrap();
+            for i in 0..14 {
+                let p = payload(i, MAX_PAYLOAD);
+                oracle.push((ring.append(&p).await.unwrap(), p));
+                let next = reader.read_with(|r| r.next_pos()).unwrap().unwrap();
+                if i == 0 {
+                    reader.commit_handle().unwrap().commit(next);
+                }
+            }
+            ring.flush().await.unwrap();
+            assert!(ring.tail() > 4096);
+            disk.crash(&mut SimRng::new(0))
+        });
+        let disk = if power_loss { crashed } else { disk };
+
+        let end = with_ring(&cfg, &disk, async |ring| {
+            let tail = ring.tail();
+            assert!(tail > 4096);
+            assert_eq!(ring.monitor().readers()[0].committed, 4096);
+            assert_eq!(
+                ring.reader(blocking_named("r")).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            let mut lossy = ring.reader(named("r", StartAt::Committed)).unwrap();
+            let Err(ReadError::Lagged { skipped_bytes }) = lossy.read_with(|_| ()) else {
+                panic!("the loss was not reported");
+            };
+            assert_eq!(lossy.position() - skipped_bytes, 4096);
+            drop(lossy);
+
+            let mut reader = ring
+                .reader(ReaderOptions {
+                    start: StartAt::Oldest,
+                    ..blocking_named("r")
+                })
+                .unwrap();
+            assert_eq!(reader.position(), tail);
+            let end = ring.write_pos();
+            let left: Vec<_> = oracle.iter().filter(|r| r.0 >= tail).cloned().collect();
+            assert_eq!(read_to(&mut reader, end).await, left);
+            reader.commit_handle().unwrap().commit(end);
+            end
+        });
+
+        with_ring(&cfg, &disk, async |ring| {
+            let reader = ring.reader(blocking_named("r")).unwrap();
+            assert_eq!(reader.position(), end);
+        });
+    }
+}
+
 fn blocking_named(name: &str) -> ReaderOptions {
     ReaderOptions {
         kind: ReaderKind::Blocking,

@@ -168,7 +168,8 @@ impl RingCore {
             .iter()
             .map(|r| ReaderSlot {
                 name: r.name,
-                committed: r.committed.clamp(tail, head),
+                // not raised to tail: a commit older than tail tells that records may be lost
+                committed: r.committed.min(head),
             })
             .collect();
         let core = RingCore {
