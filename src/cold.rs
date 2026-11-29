@@ -120,7 +120,7 @@ impl ColdCursor {
             self.recycle_current();
             self.issue();
             if self.inflight.is_empty() {
-                return if inner.is_open() {
+                return if inner.can_read_disk() {
                     Ok(ColdRead::Pending)
                 } else {
                     Err(ReadError::Unreachable { pos })
@@ -169,7 +169,7 @@ impl ColdCursor {
         }
         self.issue();
         if self.inflight.is_empty() {
-            if !self.inner.is_open() {
+            if !self.inner.can_read_disk() {
                 self.stop_waiting();
                 return Poll::Ready(Err(ReadError::Unreachable { pos }));
             }
@@ -211,7 +211,7 @@ impl ColdCursor {
             let res = res.unwrap_or_else(|| Err(io::Error::other("the read thread exited")));
             match res {
                 // the read threads are gone once the ring is closed: retrying would fail again
-                Err(_) if front.retries < COLD_READ_RETRIES && inner.is_open() => {
+                Err(_) if front.retries < COLD_READ_RETRIES && inner.can_read_disk() => {
                     front.retries += 1;
                     let buf = inner.take_cold_buf();
                     let disk_off = inner.core.geometry().disk_off(front.seg);
@@ -234,7 +234,7 @@ impl ColdCursor {
             && inner.cold_inflight.get() < inner.cold_max_inflight
             && self.next_issue < inner.core.mem_low()
             && (self.inflight.is_empty() || inner.cold_starved.get() == 0)
-            && inner.is_open()
+            && inner.can_read_disk()
         {
             let seg = self.next_issue;
             let rx = inner.submit_cold_read(geo.disk_off(seg), inner.take_cold_buf());
@@ -287,7 +287,13 @@ impl Inner {
             .unwrap_or_else(|| vec![0; self.core.geometry().seg_size() as usize].into_boxed_slice())
     }
 
-    /// Only while the ring is open: the read threads are closed with it.
+    /// Until the ring is closed or failed. While it is closing, readers still read from disk, so
+    /// that a shutdown waiting for them lets them catch up.
+    pub(crate) fn can_read_disk(&self) -> bool {
+        self.cold_reads.borrow().is_some()
+    }
+
+    /// Only while `can_read_disk`.
     fn submit_cold_read(&self, disk_off: u64, buf: Box<[u8]>) -> ReadDone {
         self.cold_reads
             .borrow()
