@@ -255,16 +255,17 @@ producer ──▶ ring thread ──▶ ring-flush ──▶ file
 **擬似 uploader**:
 
 - payload の合計が `max_bytes` に達するか、最初の未 upload のレコードを受け取ってから `linger` が過ぎたら、溜めた分を 1 回で upload する（sleep で代用し、通信はしない）。commit するのは**upload が終わった後**で、その batch の最後の `end_pos` を使う。
+- `linger` の期限は、受信する前にも確認する。`timeout_at` は先に `recv()` を調べるので、受信が途切れないと期限が過ぎても気づかない（実際に起きた）。
 - upload 時間は、固定、ばらつきあり、ときどき長く止まる、の 3 種類。ばらつきは seed から決める。
 - upload は 1 本ずつ行う。並列にする場合は、**連続して完了したところまで**しか commit してはいけない。`commit` は最大値を記録するので、後の batch を先に commit すると、前の batch が失敗したときに再送されなくなる。
 - `linger` なしのケースも 1 つ用意する（課題 2 の再発防止）。shutdown が timeout を待たずに終わり、全件の commit が永続化されることを確かめる。
 
 | ケース | 内容 | 空振り防止 |
 |---|---|---|
-| B1 速い uploader | writer の速度を抑え、uploader が追いつく状態にする | writer が reader を待った回数が 0 |
+| B1 速い uploader | writer は reader との差が `(M − 3)·S` を超えたら待つ（時間ではなく位置で調整する）。uploader は `linger` だけで区切る | writer が reader を待った回数と、cold read の回数が 0。`linger` による upload が起きた |
 | B2 遅い uploader | writer は速度を制限せず、uploader を遅くする | 10 周以上、cold read が起きた、writer が reader を待った |
-| B3 止まっては追いつく uploader | ときどき長く止まり、その後は速く処理する | 受信のたびに調べた `pos` が `mem_low` より前だったことも、以後だったこともある（hot と cold を行き来した） |
-| B4 `Written` | B2 を `Written` で行う | B2 と同じ |
+| B3 止まっては追いつく uploader | uploader はときどき長く止まる。writer は reader を待つまで全速で書き、reader が追いつくまで止まることを繰り返す | 2 回以上追いついた。受信のたびに調べた `pos` が `mem_low` より前だったことも、以後だったこともある（hot と cold を行き来した） |
+| B4 `Written` | B2 と B1 を `Written` で行う | それぞれ B2、B1 と同じ。B1 では、まだ durable でない batch が届いたことも（大きいレコードだけでは少ないので、レコード長を通した合計で調べる） |
 | B5 local reader + 自前の channel（P2） | `ready()` と `read_batch_with` で読み、コピーを自前の bounded channel で upload thread に送る。channel の空き待ちで reader が遅れる。commit には `CommitHandle` を使う | B2 と同じ。`subscribe` も内部で同じ `Reader` を使うので、優先度は低い |
 
 共通の判定:
@@ -570,7 +571,7 @@ e2e の harness は使わず、小さな再現テストを `src/tests/` に置�
 #### T2 の内訳（P0）: B
 
 - [x] T2a. 擬似 uploader（`linger` あり）と B2。全件の一致、durable の位置、開き直した後の commit、`verify_disk` を確かめる（§3 B）
-- [ ] T2b. B1、B3、B4 と、hot / cold / reader 待ちの空振り防止。segment size と runway の条件も変える（§2.5、§4）
+- [x] T2b. B1、B3、B4 と、hot / cold / reader 待ちの空振り防止。segment size と runway の条件も変える（§2.5、§4）
 - [ ] T2c. `linger` なしの uploader。shutdown が timeout を待たずに終わり、全件の commit が永続化されることを確かめる（T0b の確認。課題 3 は T0c の小さなテストで足りるので、e2e には入れない）
 
 #### T3 の内訳（P0）: D1 / D2
