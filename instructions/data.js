@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795966056049,
+  "lastUpdate": 1795966822970,
   "repoUrl": "https://github.com/mox692/spoolith",
   "entries": {
     "instructions": [
@@ -1620,6 +1620,114 @@ window.BENCHMARK_DATA = {
             "value": 286763,
             "unit": "instructions",
             "extra": "estimated cycles: 727962"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "moymoymox@gmail.com",
+            "name": "Motoyuki Kimura",
+            "username": "mox692"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5e5a6141633dddc6e24323ab0bc24567d9c80740",
+          "message": "fix(reader): do not skip records that the writer is not about to overwrite (#32)",
+          "timestamp": "2026-11-30T00:39:47+09:00",
+          "tree_id": "5055fb08ce5ee2c06adb74cc265081970fce2216",
+          "url": "https://github.com/mox692/spoolith/commit/5e5a6141633dddc6e24323ab0bc24567d9c80740"
+        },
+        "date": 1795966822203,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "append/try_append/p16",
+            "value": 55227,
+            "unit": "instructions",
+            "extra": "estimated cycles: 85686"
+          },
+          {
+            "name": "append/try_append/p64",
+            "value": 56392,
+            "unit": "instructions",
+            "extra": "estimated cycles: 89975"
+          },
+          {
+            "name": "append/try_append/p256",
+            "value": 74887,
+            "unit": "instructions",
+            "extra": "estimated cycles: 132302"
+          },
+          {
+            "name": "append/try_append/p1024",
+            "value": 171702,
+            "unit": "instructions",
+            "extra": "estimated cycles: 329305"
+          },
+          {
+            "name": "append/try_append/p16_crc",
+            "value": 370226,
+            "unit": "instructions",
+            "extra": "estimated cycles: 535785"
+          },
+          {
+            "name": "append/try_append/p64_crc",
+            "value": 425390,
+            "unit": "instructions",
+            "extra": "estimated cycles: 612065"
+          },
+          {
+            "name": "append/try_append/p256_crc",
+            "value": 659882,
+            "unit": "instructions",
+            "extra": "estimated cycles: 942341"
+          },
+          {
+            "name": "append/try_append/p1024_crc",
+            "value": 1974686,
+            "unit": "instructions",
+            "extra": "estimated cycles: 2860963"
+          },
+          {
+            "name": "read/read_each/p64",
+            "value": 272304,
+            "unit": "instructions",
+            "extra": "estimated cycles: 432652"
+          },
+          {
+            "name": "read/read_each/p1024",
+            "value": 273704,
+            "unit": "instructions",
+            "extra": "estimated cycles: 434752"
+          },
+          {
+            "name": "read/read_batch/p64",
+            "value": 141305,
+            "unit": "instructions",
+            "extra": "estimated cycles: 208553"
+          },
+          {
+            "name": "read/read_batch/p1024",
+            "value": 142621,
+            "unit": "instructions",
+            "extra": "estimated cycles: 210481"
+          },
+          {
+            "name": "recovery/open/clean",
+            "value": 268539,
+            "unit": "instructions",
+            "extra": "estimated cycles: 693938"
+          },
+          {
+            "name": "recovery/open/crash",
+            "value": 286763,
+            "unit": "instructions",
+            "extra": "estimated cycles: 727912"
           }
         ]
       }
