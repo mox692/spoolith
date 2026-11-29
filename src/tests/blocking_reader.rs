@@ -129,13 +129,14 @@ fn lossy_reader_does_not_hold_the_writer() {
                 ..Default::default()
             })
             .unwrap();
-        let (appended, appender) = spawn_appender(&ring, 6);
+        // enough for tail to pass the reader
+        let (appended, appender) = spawn_appender(&ring, 12);
         tokio::time::timeout(Duration::from_secs(10), appender)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        assert_eq!(appended.borrow().len(), 6);
+        assert_eq!(appended.borrow().len(), 12);
         assert!(matches!(
             lossy.read_with(|_| ()),
             Err(ReadError::Lagged { .. })

@@ -4,12 +4,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 
 use tokio::sync::oneshot;
 
-use super::{FlushDone, FlushJob, Flusher, IoBackend, Storage, prealloc};
+use super::{
+    ColdReads, FlushDone, FlushJob, Flusher, IoBackend, ReadDone, ReadJob, Storage, prealloc,
+};
 use crate::config::{ChecksumMode, Config, SyncMode};
 use crate::header::{FLAG_CHECKSUM_PER_RECORD, HEADER_SIZE, Header, new_instance_id, slot_offset};
 use crate::memory::RingMemory;
@@ -108,6 +110,14 @@ impl Storage for FileStorage {
         self.file = OpenOptions::new().read(true).write(true).open(&self.path)?;
         Ok(())
     }
+
+    fn read_handle(&self) -> io::Result<Self> {
+        Ok(FileStorage {
+            file: OpenOptions::new().read(true).open(&self.path)?,
+            path: self.path.clone(),
+            sync: self.sync,
+        })
+    }
 }
 
 type Request = (FlushJob, oneshot::Sender<io::Result<u64>>);
@@ -156,5 +166,64 @@ fn flush_thread<S: Storage>(storage: S, mem: Arc<RingMemory>, rx: mpsc::Receiver
     let mut flusher = Flusher::new(storage);
     while let Ok((job, done)) = rx.recv() {
         let _ = done.send(flusher.flush(&mem, job));
+    }
+}
+
+/// Threads that read from disk, sharing one queue. Each has its own handle to the storage.
+pub(crate) struct ReadThreads {
+    tx: Option<mpsc::Sender<ReadJob>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl ReadThreads {
+    pub fn spawn<S: Storage>(storage: &S, count: u32) -> io::Result<ReadThreads> {
+        let (tx, rx) = mpsc::channel::<ReadJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        let threads = (0..count)
+            .map(|i| {
+                let (mut storage, rx) = (storage.read_handle()?, rx.clone());
+                std::thread::Builder::new()
+                    .name(format!("ring-read-{i}"))
+                    .spawn(move || {
+                        // the lock is held only to take a job, not while reading
+                        while let Ok(job) = { rx.lock().unwrap().recv() } {
+                            let mut buf = job.buf;
+                            let res = storage.read_at(&mut buf, job.disk_off).map(|()| buf);
+                            let _ = job.done.send(res);
+                        }
+                    })
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(ReadThreads {
+            tx: Some(tx),
+            threads,
+        })
+    }
+}
+
+impl ColdReads for ReadThreads {
+    fn submit_read(&self, disk_off: u64, buf: Box<[u8]>) -> ReadDone {
+        let (done, rx) = oneshot::channel();
+        // the threads exit only when this is dropped
+        let _ = self
+            .tx
+            .as_ref()
+            .expect("read threads closed")
+            .send(ReadJob {
+                disk_off,
+                buf,
+                done,
+            });
+        rx
+    }
+}
+
+impl Drop for ReadThreads {
+    fn drop(&mut self) {
+        // the threads finish the queued reads first
+        drop(self.tx.take());
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
     }
 }

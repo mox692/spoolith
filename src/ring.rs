@@ -28,8 +28,8 @@ use crate::commit::{CommitSlot, CommitWake, commit_slots};
 use crate::config::Config;
 use crate::core::{self, HotRead, RecoveryInfo, RingCore};
 use crate::frame::{FRAME_HDR, frame_len};
-use crate::io::thread::{FileStorage, ThreadBackend};
-use crate::io::{IoBackend, Storage};
+use crate::io::thread::{FileStorage, ReadThreads, ThreadBackend};
+use crate::io::{ColdReads, IoBackend, Storage};
 use crate::monitor::RingMonitor;
 use crate::remote::{ControlReceiver, RingHandle, Subscribe, control_channel, serve};
 
@@ -95,8 +95,8 @@ impl std::error::Error for AppendError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadError {
-    /// The position is older than the memory window (`Ring::mem_low`). Reading from disk (cold
-    /// read, section 9.4) is not implemented yet.
+    /// The position is older than the memory window (`Ring::mem_low`): `Ring::read_hot` reads
+    /// only from memory, and a blocking reader cannot move there.
     NotInMemory { mem_low: u64 },
     /// The position is past the write position or not 8-byte aligned.
     InvalidPosition,
@@ -106,6 +106,8 @@ pub enum ReadError {
     Lagged { skipped_bytes: u64 },
     /// The ring is closed (or failed) and a `Reader` has read every record it will ever see.
     Closed,
+    /// Reading from disk failed.
+    Io { kind: io::ErrorKind },
 }
 
 impl fmt::Display for ReadError {
@@ -120,6 +122,7 @@ impl fmt::Display for ReadError {
                 write!(f, "the reader lagged and skipped {skipped_bytes} bytes")
             }
             ReadError::Closed => f.write_str("the ring is closed and every record has been read"),
+            ReadError::Io { kind } => write!(f, "reading from disk failed: {kind}"),
         }
     }
 }
@@ -165,6 +168,18 @@ pub(crate) struct Inner {
     pub(crate) commits: RefCell<Vec<CommitSlot>>,
     pub(crate) commit_wake: Arc<CommitWake>,
     control: mpsc::UnboundedSender<Subscribe>,
+    /// Kept until every reader is gone, so that readers can read from disk after the ring closed.
+    pub(crate) cold_reads: Box<dyn ColdReads>,
+    pub(crate) cold_readahead: u32,
+    pub(crate) cold_max_inflight: u32,
+    /// Reads from disk in flight (or completed but not yet parsed), over all readers.
+    pub(crate) cold_inflight: Cell<u32>,
+    /// Readers waiting for `cold_inflight` to drop below `cold_max_inflight`.
+    pub(crate) cold_waiters: WakerList,
+    /// Number of readers waiting in `cold_waiters`.
+    pub(crate) cold_starved: Cell<u32>,
+    /// Segment-sized buffers for reading from disk, reused.
+    pub(crate) cold_bufs: RefCell<Vec<Box<[u8]>>>,
 }
 
 impl Ring {
@@ -179,7 +194,16 @@ impl Ring {
 
     pub(crate) fn with_storage<S: Storage>(
         cfg: &Config,
+        storage: S,
+    ) -> io::Result<(Ring, RingDriver)> {
+        let reads = ReadThreads::spawn(&storage, cfg.io.cold_read_threads)?;
+        Ring::with_backends(cfg, storage, Box::new(reads))
+    }
+
+    pub(crate) fn with_backends<S: Storage>(
+        cfg: &Config,
         mut storage: S,
+        cold_reads: Box<dyn ColdReads>,
     ) -> io::Result<(Ring, RingDriver)> {
         let core = RingCore::open(&mut storage, cfg)?;
         let backend = ThreadBackend::spawn(storage, core.memory().clone())?;
@@ -205,6 +229,13 @@ impl Ring {
             commits: RefCell::new(commits),
             control: control_tx,
             commit_wake: Arc::default(),
+            cold_reads,
+            cold_readahead: cfg.cold_readahead,
+            cold_max_inflight: cfg.cold_max_inflight,
+            cold_inflight: Cell::new(0),
+            cold_waiters: WakerList::default(),
+            cold_starved: Cell::new(0),
+            cold_bufs: RefCell::new(Vec::new()),
         });
         Ok((
             Ring {
@@ -681,7 +712,7 @@ pub(crate) struct WakerList {
 }
 
 impl WakerList {
-    fn register(&self, key: &mut Option<usize>, waker: &Waker) {
+    pub(crate) fn register(&self, key: &mut Option<usize>, waker: &Waker) {
         let k = *key.get_or_insert_with(|| {
             self.free.borrow_mut().pop().unwrap_or_else(|| {
                 let mut slots = self.slots.borrow_mut();
@@ -696,12 +727,12 @@ impl WakerList {
         self.armed.set(true);
     }
 
-    fn remove(&self, key: usize) {
+    pub(crate) fn remove(&self, key: usize) {
         self.slots.borrow_mut()[key] = None;
         self.free.borrow_mut().push(key);
     }
 
-    fn wake_all(&self) {
+    pub(crate) fn wake_all(&self) {
         self.armed.set(false);
         // take them first: waking must not happen while the list is borrowed
         let wakers: Vec<Waker> = self

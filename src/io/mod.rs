@@ -27,6 +27,25 @@ pub(crate) trait Storage: Send + 'static {
     fn reopen(&mut self) -> io::Result<()> {
         Ok(())
     }
+    /// Another handle to the same storage, for reading on another thread.
+    fn read_handle(&self) -> io::Result<Self>
+    where
+        Self: Sized;
+}
+
+/// Reads one segment from disk into `buf`, which comes back with the result.
+pub(crate) struct ReadJob {
+    pub disk_off: u64,
+    pub buf: Box<[u8]>,
+    pub done: oneshot::Sender<io::Result<Box<[u8]>>>,
+}
+
+pub(crate) type ReadDone = oneshot::Receiver<io::Result<Box<[u8]>>>;
+
+/// Runs reads from disk outside the ring thread, on a queue separate from flushes.
+pub(crate) trait ColdReads {
+    /// Does not block.
+    fn submit_read(&self, disk_off: u64, buf: Box<[u8]>) -> ReadDone;
 }
 
 /// A loan of the ring-memory range `[prev_head, head)` and a snapshot of the header (section 7.2).

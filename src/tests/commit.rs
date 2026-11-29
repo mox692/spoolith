@@ -6,11 +6,11 @@ use std::time::Duration;
 use tokio::task::spawn_local;
 
 use super::ring::{config, new_disk, open, runtime};
-use super::{MAX_PAYLOAD, Records, SimRing, payload};
+use super::{MAX_PAYLOAD, Records, SimRing, payload, read_to};
 use crate::config::Config;
 use crate::io::sim::{SimDisk, SimRng};
 use crate::reader::{Reader, ReaderKind, ReaderOptions, StartAt};
-use crate::ring::{ReadError, Ring};
+use crate::ring::Ring;
 
 fn named(name: &str, start: StartAt) -> ReaderOptions {
     ReaderOptions {
@@ -198,15 +198,17 @@ fn invalid_names_are_rejected() {
 }
 
 /// After a restart only the current segment is in memory. A commit older than that cannot be
-/// served by a blocking reader yet; a lossy reader starts with `Lagged`
+/// served by a blocking reader yet; a lossy reader reads it from disk
 #[test]
 fn commit_older_than_memory_window() {
     let cfg = commit_config();
     let disk = new_disk(&cfg);
+    let mut oracle = Vec::new();
     with_ring(&cfg, &disk, async |ring| {
         let mut reader = ring.reader(named("r", StartAt::Oldest)).unwrap();
         for i in 0..3 {
-            ring.append(&payload(i, MAX_PAYLOAD)).await.unwrap();
+            let p = payload(i, MAX_PAYLOAD);
+            oracle.push((ring.append(&p).await.unwrap(), p));
         }
         let next = reader.read_with(|r| r.next_pos()).unwrap().unwrap();
         reader.commit_handle().unwrap().commit(next);
@@ -224,9 +226,6 @@ fn commit_older_than_memory_window() {
         );
         let mut lossy = ring.reader(named("r", StartAt::Committed)).unwrap();
         assert_eq!(lossy.position(), 4096);
-        assert!(matches!(
-            lossy.read_with(|_| ()),
-            Err(ReadError::Lagged { .. })
-        ));
+        assert_eq!(read_to(&mut lossy, ring.write_pos()).await, oracle[1..]);
     });
 }

@@ -46,11 +46,12 @@ async fn within_timeout<T>(f: impl Future<Output = T>) -> T {
         .expect("timed out")
 }
 
-/// Receives until the subscription ends, committing each batch. Returns the records and the
-/// size of each batch
-async fn consume(mut sub: Subscription) -> (Records, Vec<usize>) {
+/// Receives `count` records, committing each batch. Returns the records and the size of each
+/// batch
+async fn consume(sub: &mut Subscription, count: usize) -> (Records, Vec<usize>) {
     let (mut records, mut sizes) = (Vec::new(), Vec::new());
-    while let Some(event) = sub.recv().await {
+    while records.len() < count {
+        let event = sub.recv().await.expect("the subscription ended early");
         match event {
             Event::Data(batch) => {
                 sizes.push(batch.records().map(|r| r.data.len()).sum());
@@ -64,7 +65,8 @@ async fn consume(mut sub: Subscription) -> (Records, Vec<usize>) {
 }
 
 /// A consumer on its own thread and runtime receives every record in order, and its commit is
-/// persisted
+/// persisted. The ring shuts down only after the last commit: a commit made after the shutdown
+/// header is written is lost
 #[test]
 fn consumer_on_another_thread() {
     let mut cfg = config(4, 11, 2);
@@ -74,12 +76,13 @@ fn consumer_on_another_thread() {
     let (records, sizes) = with_ring(&cfg, &disk, async |ring| {
         let handle = ring.handle();
         let (done_tx, done) = oneshot::channel();
+        let (ended_tx, ended) = oneshot::channel();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap();
-            let out = rt.block_on(async {
-                let sub = handle
+            rt.block_on(async {
+                let mut sub = handle
                     .subscribe(SubscribeOptions {
                         reader: oldest(ReaderKind::Lossy, Some("remote")),
                         max_batch_bytes: 1000,
@@ -87,9 +90,10 @@ fn consumer_on_another_thread() {
                     })
                     .await
                     .unwrap();
-                consume(sub).await
+                done_tx.send(consume(&mut sub, 40).await).unwrap();
+                // the subscription ends once the ring is closed and everything is delivered
+                ended_tx.send(sub.recv().await.is_none()).unwrap();
             });
-            done_tx.send(out).unwrap();
         });
         for i in 0..40 {
             let p = payload(i, 100 + i as usize * 7);
@@ -98,10 +102,9 @@ fn consumer_on_another_thread() {
                 yield_now().await;
             }
         }
-        // the subscription ends once the ring is closed and everything is delivered
-        let shutdown = ring.shutdown();
-        let (out, res) = within_timeout(async { (done.await.unwrap(), shutdown.await) }).await;
-        res.unwrap();
+        let out = within_timeout(done).await.unwrap();
+        ring.shutdown().await.unwrap();
+        assert!(within_timeout(ended).await.unwrap());
         out
     });
     assert_eq!(records, oracle);

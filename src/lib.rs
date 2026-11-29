@@ -1,5 +1,6 @@
 //! A ring buffer with disk persistence. See `docs/design.md` for the design.
 
+mod cold;
 mod commit;
 mod config;
 mod core;
