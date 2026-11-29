@@ -10,7 +10,7 @@ use super::ring::{config, new_disk, runtime};
 use super::{MAX_PAYLOAD, Records, S, payload, read_to};
 use crate::config::Config;
 use crate::io::sim::{HeldReads, SimDisk};
-use crate::reader::{Reader, ReaderOptions, StartAt};
+use crate::reader::{LagPolicy, Reader, ReaderOptions, StartAt};
 use crate::ring::{ReadError, Ring, RingDriver};
 
 const SEG: u64 = S as u64;
@@ -149,7 +149,13 @@ fn overwritten_read_ahead_is_not_used() {
         let mut oracle = Vec::new();
         // one record and an end marker per segment
         append_n(&ring, &mut oracle, 4, 3000).await;
-        let mut reader = ring.reader(oldest()).unwrap();
+        // resume exactly at tail
+        let mut reader = ring
+            .reader(ReaderOptions {
+                lag_policy: LagPolicy::Oldest { slack_segments: 0 },
+                ..oldest()
+            })
+            .unwrap();
         assert_eq!(read_one(&mut reader), Ok(None));
         assert_eq!(reads.len(), 2);
         reads.run(0);

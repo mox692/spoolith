@@ -40,6 +40,11 @@ pub struct Config {
     /// Segments read from disk at once by all readers together (at least 1). Bounds the memory
     /// used for reading from disk to about this many segments.
     pub cold_max_inflight: u32,
+    /// A lossy reader does not read the segments this close to `tail` from disk: the writer
+    /// would likely overtake them before the read completes, and the reader would read
+    /// nothing but keep re-reading. It lags (skips ahead) instead. Should be above
+    /// `cold_readahead`.
+    pub cold_guard_segments: u32,
 }
 
 impl Config {
@@ -61,6 +66,7 @@ impl Config {
             warm_segments: 0,
             cold_readahead: 4,
             cold_max_inflight: 16,
+            cold_guard_segments: 5,
         }
     }
 

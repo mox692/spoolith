@@ -22,6 +22,6 @@ pub use commit::CommitHandle;
 pub use config::{ChecksumMode, Config, IoConfig, Preallocate, SyncMode};
 pub use core::RecoveryInfo;
 pub use monitor::{ReaderPosition, RingMonitor};
-pub use reader::{Reader, ReaderKind, ReaderOptions, StartAt, Visibility};
+pub use reader::{LagPolicy, Reader, ReaderKind, ReaderOptions, StartAt, Visibility};
 pub use remote::{Batch, Event, RingHandle, SubscribeOptions, Subscription};
 pub use ring::{AppendError, ReadError, Record, Ring, RingDriver};

@@ -13,7 +13,7 @@ use super::ring::runtime;
 use super::{MAX_PAYLOAD, payload, small_config};
 use crate::config::{ChecksumMode, Config};
 use crate::io::sim::{HeldReads, SimDisk, SimRng};
-use crate::reader::{Reader, ReaderOptions, StartAt};
+use crate::reader::{LagPolicy, Reader, ReaderOptions, StartAt};
 use crate::ring::{ReadError, Ring};
 
 #[derive(Debug, Clone)]
@@ -24,7 +24,7 @@ enum Op {
     /// Run the i-th held read (modulo the number held)
     RunRead(usize),
     FailRead(usize),
-    NewReader,
+    NewReader(LagPolicy),
     Crash,
 }
 
@@ -38,8 +38,16 @@ fn op() -> impl Strategy<Value = Op> {
         4 => prop_oneof![3 => 1usize..300, 1 => 1..3 * MAX_PAYLOAD].prop_map(Op::Read),
         1 => any::<usize>().prop_map(Op::RunRead),
         1 => any::<usize>().prop_map(Op::FailRead),
-        1 => Just(Op::NewReader),
+        1 => lag_policy().prop_map(Op::NewReader),
         1 => Just(Op::Crash),
+    ]
+}
+
+fn lag_policy() -> impl Strategy<Value = LagPolicy> {
+    prop_oneof![
+        (0u32..4).prop_map(|slack_segments| LagPolicy::Oldest { slack_segments }),
+        Just(LagPolicy::Hot),
+        Just(LagPolicy::Latest),
     ]
 }
 
@@ -48,19 +56,30 @@ fn config() -> impl Strategy<Value = Config> {
     (1u32..3)
         .prop_flat_map(|m_log| {
             let m = 1 << m_log;
-            (Just(m), 1..m, 0u32..5, 1u32..4, 1u32..5, any::<bool>())
+            (
+                Just(m),
+                1..m,
+                0u32..5,
+                1u32..4,
+                1u32..5,
+                0u32..4,
+                any::<bool>(),
+            )
         })
-        .prop_map(|(m, r, extra, readahead, max_inflight, per_record)| {
-            let mut cfg = small_config(m, m + r + extra, r);
-            cfg.flush_interval = std::time::Duration::from_secs(3600);
-            cfg.flush_threshold = u64::MAX;
-            cfg.cold_readahead = readahead;
-            cfg.cold_max_inflight = max_inflight;
-            if per_record {
-                cfg.checksum = ChecksumMode::PerRecord;
-            }
-            cfg
-        })
+        .prop_map(
+            |(m, r, extra, readahead, max_inflight, guard, per_record)| {
+                let mut cfg = small_config(m, m + r + extra, r);
+                cfg.flush_interval = std::time::Duration::from_secs(3600);
+                cfg.flush_threshold = u64::MAX;
+                cfg.cold_readahead = readahead;
+                cfg.cold_max_inflight = max_inflight;
+                cfg.cold_guard_segments = guard;
+                if per_record {
+                    cfg.checksum = ChecksumMode::PerRecord;
+                }
+                cfg
+            },
+        )
 }
 
 struct Sim {
@@ -70,17 +89,21 @@ struct Sim {
     driver: tokio::task::JoinHandle<std::io::Result<()>>,
     reads: HeldReads,
     reader: Reader,
+    policy: LagPolicy,
     /// Every record written, by position. Records lost in a power loss are removed.
     oracle: BTreeMap<u64, Vec<u8>>,
     next_id: u64,
 }
 
-fn oldest() -> ReaderOptions {
+fn oldest(lag_policy: LagPolicy) -> ReaderOptions {
     ReaderOptions {
         start: StartAt::Oldest,
+        lag_policy,
         ..Default::default()
     }
 }
+
+const AT_TAIL: LagPolicy = LagPolicy::Oldest { slack_segments: 0 };
 
 impl Sim {
     fn open(cfg: Config, disk: SimDisk) -> Sim {
@@ -88,7 +111,7 @@ impl Sim {
         let (ring, driver) =
             Ring::with_backends(&cfg, disk.storage(), Box::new(reads.clone())).unwrap();
         let driver = spawn_local(driver.run());
-        let reader = ring.reader(oldest()).unwrap();
+        let reader = ring.reader(oldest(AT_TAIL)).unwrap();
         Sim {
             cfg,
             disk,
@@ -96,6 +119,7 @@ impl Sim {
             driver,
             reads,
             reader,
+            policy: AT_TAIL,
             oracle: BTreeMap::new(),
             next_id: 0,
         }
@@ -116,7 +140,10 @@ impl Sim {
             Op::RunRead(i) if self.reads.len() > 0 => self.reads.run(i % self.reads.len()),
             Op::FailRead(i) if self.reads.len() > 0 => self.reads.fail(i % self.reads.len()),
             Op::RunRead(_) | Op::FailRead(_) => {}
-            Op::NewReader => self.reader = self.ring.reader(oldest()).unwrap(),
+            Op::NewReader(policy) => {
+                self.reader = self.ring.reader(oldest(policy)).unwrap();
+                self.policy = policy;
+            }
             Op::Crash => self.crash(rng).await,
         }
     }
@@ -140,7 +167,7 @@ impl Sim {
             Ok(n) => assert_eq!(n, got.len()),
             Err(ReadError::Lagged { skipped_bytes }) => {
                 assert!(got.is_empty());
-                assert_eq!(self.reader.position(), self.ring.tail());
+                assert_eq!(self.reader.position(), self.lag_target());
                 assert_eq!(before + skipped_bytes, self.reader.position());
             }
             // injected. The reader may have stepped over a segment-end marker first
@@ -150,6 +177,20 @@ impl Sim {
                 assert!(pos == before || pos.is_multiple_of(self.cfg.segment_size as u64));
             }
             Err(e) => panic!("{e:?} at {before}"),
+        }
+    }
+
+    /// Where a lagged reader resumes, by its policy
+    fn lag_target(&self) -> u64 {
+        let s = u64::from(self.cfg.segment_size);
+        let (tail, mem_low) = (self.ring.tail(), self.ring.mem_low());
+        match self.policy {
+            LagPolicy::Oldest { slack_segments } => {
+                let slack = slack_segments.max(self.cfg.cold_guard_segments);
+                (tail + u64::from(slack) * s).min(mem_low)
+            }
+            LagPolicy::Hot => mem_low,
+            LagPolicy::Latest => self.ring.write_pos(),
         }
     }
 
@@ -176,7 +217,7 @@ impl Sim {
     fn check_all(&mut self) {
         // the old reader would hold room under cold_max_inflight
         self.reader = self.ring.reader(ReaderOptions::default()).unwrap();
-        let mut reader = self.ring.reader(oldest()).unwrap();
+        let mut reader = self.ring.reader(oldest(AT_TAIL)).unwrap();
         let start = reader.position();
         let mut got = Vec::new();
         while reader.position() < self.ring.write_pos() {

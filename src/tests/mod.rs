@@ -7,6 +7,7 @@ mod commit;
 mod core_basic;
 mod crash_sim;
 mod file_backend;
+mod lag_policy;
 mod monitor;
 mod reader;
 mod remote;
@@ -34,6 +35,8 @@ pub(crate) fn small_config(m: u32, d: u32, r: u32) -> Config {
     cfg.memory_segments = m;
     cfg.runway_segments = r;
     cfg.max_flush_bytes = u64::from(r * S);
+    // with a few segments, the default guard would cover most of the disk
+    cfg.cold_guard_segments = 0;
     cfg
 }
 

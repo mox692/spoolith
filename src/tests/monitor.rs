@@ -9,7 +9,7 @@ use super::{MAX_PAYLOAD, payload};
 use crate::config::Config;
 use crate::io::sim::SimDisk;
 use crate::monitor::{ReaderPosition, RingMonitor};
-use crate::reader::{ReaderOptions, StartAt};
+use crate::reader::{LagPolicy, ReaderOptions, StartAt};
 use crate::ring::Ring;
 
 const _: () = {
@@ -149,7 +149,12 @@ fn lagged_reader_position_is_published() {
     let disk = new_disk(&cfg);
     with_ring(&cfg, &disk, async |ring| {
         let monitor = ring.monitor();
-        let mut reader = ring.reader(named("slow", StartAt::Oldest)).unwrap();
+        let mut reader = ring
+            .reader(ReaderOptions {
+                lag_policy: LagPolicy::Oldest { slack_segments: 0 },
+                ..named("slow", StartAt::Oldest)
+            })
+            .unwrap();
         for i in 0..6 {
             ring.append(&payload(i, MAX_PAYLOAD)).await.unwrap();
         }

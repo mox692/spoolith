@@ -18,7 +18,7 @@ fn blocking(ring: &Ring, visibility: Visibility) -> Reader {
         kind: ReaderKind::Blocking,
         visibility,
         start: StartAt::Oldest,
-        name: None,
+        ..Default::default()
     })
     .unwrap()
 }
