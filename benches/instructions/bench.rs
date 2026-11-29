@@ -81,26 +81,37 @@ fn try_append(f: Fixture) -> Fixture {
 #[library_benchmark]
 #[bench::p64(args = (64), setup = filled)]
 #[bench::p1024(args = (1024), setup = filled)]
-fn read_with(mut f: Fixture) -> Fixture {
-    let reader = f.reader.as_mut().unwrap();
-    while let Some(len) = reader.read_with(|r| r.data.len()).unwrap() {
-        black_box(len);
-    }
+fn read_each(mut f: Fixture) -> Fixture {
+    call_read_with(f.reader.as_mut().unwrap());
     f
 }
 
 #[library_benchmark]
 #[bench::p64(args = (64), setup = filled)]
 #[bench::p1024(args = (1024), setup = filled)]
-fn read_batch_with(mut f: Fixture) -> Fixture {
-    let reader = f.reader.as_mut().unwrap();
+fn read_batch(mut f: Fixture) -> Fixture {
+    call_read_batch_with(f.reader.as_mut().unwrap());
+    f
+}
+
+// Closures passed to the library must be outside the `#[library_benchmark]` functions.
+// Callgrind turns counting on or off whenever it enters a function whose name matches the
+// module gungraun wraps the benchmark in. A closure inside it puts that module into the names
+// of the generic library functions, so what was counted depended on which of them were inlined.
+
+fn call_read_with(reader: &mut Reader) {
+    while let Some(len) = reader.read_with(|r| r.data.len()).unwrap() {
+        black_box(len);
+    }
+}
+
+fn call_read_batch_with(reader: &mut Reader) {
     let n = reader
         .read_batch_with(usize::MAX, |r| {
             black_box(r.data);
         })
         .unwrap();
     assert_eq!(n, RECORDS);
-    f
 }
 
 /// A ring file filled with 4 MiB, closed cleanly or left as after a crash (the last flush is
@@ -148,7 +159,7 @@ fn open(p: Prepared) -> (Ring, RingDriver, TempDir) {
 }
 
 library_benchmark_group!(name = append, benchmarks = [try_append]);
-library_benchmark_group!(name = read, benchmarks = [read_with, read_batch_with]);
+library_benchmark_group!(name = read, benchmarks = [read_each, read_batch]);
 library_benchmark_group!(name = recovery, benchmarks = [open]);
 
 main!(library_benchmark_groups = append, read, recovery);
