@@ -1133,6 +1133,7 @@ crate 側の計測:
   1. append を拒否し（`AppendError::Closed`）、残りの data を flush する。この間も cold read は続ける
   2. 生きている `CommitHandle` を持つ名前がすべて書き込み位置まで commit するか、その handle がすべて drop されるまで待つ。`Config::shutdown_timeout`（デフォルト 5 秒、0 なら待たない）を過ぎたら、その時点の commit で先に進む（再起動後に重複がありうる）。名前の無い reader は待たない
      - Reader ではなく handle の数で判定する。remote の購読では、Reader が全件を配り終えて消えた後に、consumer が最後の commit をするため
+     - そのため、すべて読み終えた reader には、最終ヘッダを待たずに `Closed` を返す（remote なら購読が終わる）。`Durable` の reader には、残りの data がすべて durable になってから返す。最終ヘッダを待つと、`Closed` の後に最後の commit をする consumer と、その commit を待つ shutdown が、timeout まで待ち合う
   3. data がすべて durable になった後、ヘッダだけの flush で `CLEAN_SHUTDOWN` フラグを立てる。commit もこのヘッダに載せる。フラグを data と同じ flush で立てると、フラグ付きのヘッダだけが残りうる（§8.3）。次の起動後の最初の flush でフラグは消える
   4. flush thread を join し、続いて read thread を join する（発行済みの cold read は、終わるまで待つ）。ディスク上に未読のレコードが残った reader には `ReadError::Unreachable` を返す（remote なら `Event::Error`）
   5. RingMemory は、最後の参照が無くなったときに解放される（すべての I/O が終わった後）

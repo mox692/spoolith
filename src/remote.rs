@@ -165,7 +165,9 @@ pub struct Subscription {
 }
 
 impl Subscription {
-    /// The next event, or `None` once the ring is closed and every record has been delivered.
+    /// The next event, or `None` once the ring is shutting down (or has failed) and every record
+    /// has been delivered. The last records can be committed after that: the shutdown waits for
+    /// it, up to `Config::shutdown_timeout`.
     pub async fn recv(&mut self) -> Option<Event> {
         self.events.recv().await
     }

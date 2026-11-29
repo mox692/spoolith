@@ -528,7 +528,7 @@ e2e の harness は使わず、小さな再現テストを `src/tests/` に置�
   - **レコードが失われていなくても `NotFound` になることがある**。commit があるセグメントの残りが padding だけで、tail がその直後まで進んでいる場合（試したところ、同じ起動の中でも開き直した後でも `NotFound` になった）。上書きされたセグメントは読めないので、失われたかどうかは区別できない。`StartAt::Oldest` で再開すれば欠損しないが、doc には「失われた」ではなく「**失われた可能性がある**」と書く。
   - `design.md` の §8.3（手順 6）を更新する。§9.8 の `NotFound` / `Lagged` の説明は、この修正で実装と一致する。
   - **これだけでは欠損は防げない**。防ぐには (b) が要る（T3d）。
-- [ ] T0b. 課題 2: `Durable` の reader が、shutdown 中でもすべて読み終えたら `Closed` を返すようにする
+- [x] T0b. 課題 2: `Durable` の reader が、shutdown 中でもすべて読み終えたら `Closed` を返すようにする
   - 修正: `Inner::may_flush`（使っているのは `Reader::ready` だけ）が、`Closing` 中は `durable < write` のときだけ true を返すようにする。
   - テスト: `src/tests/shutdown.rs`。`Durable` の名前付き購読で、最後の commit を `recv()` が `None` を返した後に行う。長い `shutdown_timeout` でも待たずに終わり、その commit が永続化されることを確かめる。shutdown の開始時に、未 flush のデータがある場合とない場合の両方を試し、ある場合は全件届くことも確かめる。
   - `design.md` の §13 に、`Durable` の reader がいつ `Closed` になるかを書く。
