@@ -32,6 +32,9 @@ use crate::io::thread::{FileStorage, ReadThreads, ThreadBackend};
 use crate::io::{ColdReads, IoBackend, Storage};
 use crate::monitor::RingMonitor;
 use crate::remote::{ControlReceiver, RingHandle, Subscribe, control_channel, serve};
+#[cfg(feature = "metrics")]
+use crate::stats::RingStats;
+use crate::stats::Stats;
 
 /// A handle to the ring. Cloning is cheap and all clones share one ring. !Send.
 ///
@@ -193,6 +196,7 @@ pub(crate) struct Inner {
     pub(crate) cold_starved: Cell<u32>,
     /// Segment-sized buffers for reading from disk, reused.
     pub(crate) cold_bufs: RefCell<Vec<Box<[u8]>>>,
+    stats: Stats,
 }
 
 impl Ring {
@@ -252,6 +256,7 @@ impl Ring {
             cold_waiters: WakerList::default(),
             cold_starved: Cell::new(0),
             cold_bufs: RefCell::new(Vec::new()),
+            stats: Stats::new(),
         });
         Ok((
             Ring {
@@ -309,11 +314,18 @@ impl Ring {
     /// Appends a record and returns its position. If there is no room, waits for a flush or for
     /// the blocking readers to move on.
     pub async fn append(&self, payload: &[u8]) -> Result<u64, AppendError> {
+        let mut stalled = None;
         loop {
             match self.try_append(payload) {
                 Err(AppendError::Full) => {}
-                res => return res,
+                res => {
+                    if let Some(t) = stalled {
+                        self.inner.stats.stall_done(t);
+                    }
+                    return res;
+                }
             }
+            stalled.get_or_insert_with(|| self.inner.stats.timer());
             let durable = self.inner.core.durable();
             let on_reader = self.inner.core.reader_stall_at().is_some();
             Wait::new(self.inner.clone(), move |inner| {
@@ -426,6 +438,12 @@ impl Ring {
     pub fn recovery_info(&self) -> RecoveryInfo {
         self.inner.core.recovery_info()
     }
+
+    /// Flush and stall counters since the ring was opened. Needs the `metrics` feature.
+    #[cfg(feature = "metrics")]
+    pub fn stats(&self) -> RingStats {
+        self.inner.stats.snapshot()
+    }
 }
 
 impl Clone for Ring {
@@ -526,6 +544,8 @@ impl RingDriver {
             let backoff = retry_at.is_some_and(|t| now < t);
             if due && !backoff {
                 if let Some(job) = core.prepare_flush() {
+                    let start = core.durable();
+                    let timer = inner.stats.timer();
                     inner.kick_at.set(u64::MAX);
                     let done = inner
                         .backend
@@ -536,7 +556,12 @@ impl RingDriver {
                     let res = done
                         .await
                         .unwrap_or_else(|_| Err(io::Error::other("the I/O thread exited")));
-                    match core.complete_flush(res) {
+                    let res = core.complete_flush(res);
+                    match &res {
+                        Ok(head) => inner.stats.flush_done(head - start, timer),
+                        Err(_) => inner.stats.flush_failed(),
+                    }
+                    match res {
                         Ok(_) => {
                             retry_at = None;
                             // the header carried the commits
@@ -592,6 +617,7 @@ impl RingDriver {
                 Poll::Pending
             })
             .await;
+            inner.stats.driver_woke();
         }
     }
 }

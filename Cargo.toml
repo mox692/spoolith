@@ -3,6 +3,10 @@ name = "spoolith"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Flush and stall statistics (`Ring::stats`). Off by default: normal use does not need them.
+metrics = []
+
 [dependencies]
 crc32c = "0.6"
 rustix = { version = "1", features = ["fs"] }
@@ -13,6 +17,23 @@ proptest = "1"
 tempfile = "3"
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 
+# used only by the benchmarks, which run on Linux only
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# needs `gungraun-runner` of the same version (benches/instructions)
+gungraun = "0.20.1"
+hdrhistogram = { version = "7", default-features = false }
+serde_json = { version = "1", features = ["preserve_order"] }
+
 [[bench]]
 name = "throughput"
 harness = false
+
+[[bench]]
+name = "instructions"
+harness = false
+
+[[bench]]
+name = "scenarios"
+harness = false
+# reports the flush statistics
+required-features = ["metrics"]

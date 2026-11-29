@@ -76,7 +76,7 @@ GitHub Actions を前提とする。目的は「通常のテストを毎 PR で�
 | cargo-fuzz | frame / header / recovery の decode にランダム入力（破損ファイルからの復旧が落ちないこと） | nightly（短時間） |
 | cargo-deny / audit | 依存の脆弱性・ライセンス | 週次 |
 | Coverage | `cargo llvm-cov`、Codecov にアップロード | PR |
-| Bench | `criterion` 導入後に回帰検知（専用 runner 以外では参考値） | 手動 |
+| Bench | 命令数での回帰検知（PR）、固定マシンでの定期計測。詳細は `docs/benchmark.md` | PR / 日次 |
 
 ## 3. ワークフロー設計
 
