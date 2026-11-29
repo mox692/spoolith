@@ -567,12 +567,13 @@ L3 の数値を信頼できるものにするための条件。`scripts/bench/ru
 3. （P0）**fixed-rate シナリオ（R）と HDR histogram**: `benches/scenarios.rs`。ring thread の CPU 使用率とバッチレイテンシ。
 4. （P1）**`metrics` feature と `RingStats`**: crate に flush 統計を入れ、F を出す。write amplification（`/proc/self/io`）も。CI に `--features metrics` のビルドを足す。
 5. （P1 / P2）**memory（M）/ open（O）シナリオ**。
-6. （P1）**L1**: `benches/instructions` と `bench.yml` の `instructions` job。orphan の gh-pages ブランチと Pages の設定、ruleset（§5.2）を用意する。
+6. （P1）**L1**: `benches/instructions` と `bench.yml` の `instructions` job。orphan の gh-pages ブランチと Pages の設定（branch の保護は 12）。
 7. （P1）**L2**: `scripts/bench/ab.sh` と `ab` job。
 8. （P1）**L3**: 固定マシンの準備（§6）、マシン ID の登録、`run.sh` / `nightly.sh` / `publish.sh`、systemd timer（方式 B）。
 9. （P1）**可視化ページ**: gh-pages ブランチの `index.html` / `app.js`（§5.3）。マシンごとの線、基準比、変化点の表示。
 10. （P2）**reader（D）**: Step 4b 以降に足す。append → durable の遅延も Durable reader で取り直す。
 11. （P2）**soak（S）**: 週次の schedule を足す。
+12. （P2）**branch の保護**（§5.2）: master は PR 必須・force push と削除の禁止、gh-pages は force push と削除の禁止。repository ruleset でも従来の branch protection rule でもよいが、deploy key が bypass できないことを確かめる。L1 は `GITHUB_TOKEN`（job ごとの一時的な token で、fork の PR では読み取り専用）しか使わないので、無くても動く。必要になるのは L3 で固定マシンに deploy key を置くときなので、8 で鍵を置く前に済ませる。
 
 1〜5 は CI と関係なく、手元で `cargo bench` するだけでも役に立つ。6 以降は 1〜5 の出力形式が固まってから進める。
 
