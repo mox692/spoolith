@@ -228,3 +228,38 @@ proptest! {
         prop_assert_eq!(sim.ring.core.durable(), write);
     }
 }
+
+/// Found by `crash_sim`. A crash during a flush leaves its header on disk but not all of its
+/// data, so recovery drops it. The writer then writes other records into the same range, and a
+/// crash during that flush tears the new writes so that the range holds exactly what the old
+/// header describes. Recovery must not take the old header and bring back the dropped records:
+/// a newer header has to reach the disk before any data in that range does.
+#[test]
+fn dropped_flush_is_not_revived() {
+    let mut cfg = small_config(4, 7, 3);
+    cfg.max_flush_bytes = u64::from(3 * S);
+    let ops = [
+        Op::Append(4088),
+        Op::Append(0),
+        Op::Append(4088),
+        Op::Append(3395),
+        Op::Flush,
+        Op::Append(4088),
+        Op::CrashDuringFlush(2),
+        Op::Append(4088),
+        Op::CrashDuringFlush(3),
+        Op::Append(0),
+        Op::CrashDuringFlush(1),
+        Op::Append(4038),
+        Op::CrashDuringFlush(2),
+    ];
+    let mut sim = Sim {
+        ring: SimRing::create(cfg),
+        rng: SimRng::new(16489257408984389403),
+        oracle: Vec::new(),
+        next_id: 0,
+    };
+    for op in ops {
+        sim.run(op);
+    }
+}
