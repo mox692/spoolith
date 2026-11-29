@@ -2,6 +2,7 @@ pub mod checker;
 pub mod disk;
 pub mod record;
 pub mod ring;
+pub mod uploader;
 pub mod watchdog;
 
 use std::panic::resume_unwind;

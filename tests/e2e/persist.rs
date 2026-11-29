@@ -26,17 +26,6 @@ fn lengths(shape: Shape) -> [Lengths; 3] {
     ]
 }
 
-/// How many records take up at least `bytes`, with their headers but without the padding at the
-/// end of segments.
-fn records_for(records: Records, bytes: u64) -> u64 {
-    let (mut id, mut sum) = (0, 0);
-    while sum < bytes {
-        sum += 8 + records.len(id).next_multiple_of(8) as u64;
-        id += 1;
-    }
-    id
-}
-
 /// Writes less than a lap, then in another file at least `bytes`, which must be `laps` laps.
 /// After laps, only the newest records can be checked.
 fn write_once(shape: Shape, bytes: u64, laps: u64) {
@@ -63,8 +52,8 @@ fn write_once(shape: Shape, bytes: u64, laps: u64) {
             ctx.stage(format!("{shape:?} {lengths:?}: {laps} laps"));
             let cfg = shape.config(&ctx.path(&format!("laps-{i}")));
             let mut written = Written::new(records, shape.segment_size);
-            let count = records_for(records, bytes);
-            let full = write(ctx, &cfg, &mut written, Stop::Records(count));
+            let count = records.count_for(bytes);
+            let full = write(ctx, &cfg, &mut written, Stop::Records(count)).full;
             assert!(
                 written.end >= laps * shape.disk_bytes(),
                 "only {} bytes",

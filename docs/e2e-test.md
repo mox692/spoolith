@@ -198,7 +198,7 @@ Status: Draft / 2026-11-29 作成
 | disk を N 周した | `write_pos / (D·S)` |
 | cold read が起きた | Lossy の gate: 受信したレコードの `pos` が、再開時の `mem_low` より前にある。Blocking の購読: 名前付き reader の `monitor().readers()[i].pos` が `mem_low` より前にある（受信のたびに調べる） |
 | append が待たされた | 先に `try_append` を呼び、`Full` を数えてから `append().await` する。理由（flush / reader / lease）までは区別できない |
-| writer が Blocking reader を待った | `flush().await` の後も `try_append` が `Full` を返し、`write_pos − reader の pos` がほぼ H·S。lease を使わないシナリオで調べる |
+| writer が Blocking reader を待った | `flush().await` の後も `try_append` が `Full` を返し、次のセグメントに入ったときの tail（その先頭 − H·S）が reader の `pos` を越える。lease を使わないシナリオで調べる |
 | `Lagged` が起きた / 起きなかった | 受け取った `Lagged` の数 |
 | I6 で chunk を捨てた | **公開 API では観測できない**（下記） |
 
@@ -512,7 +512,7 @@ CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECK
 |---|---|---|---|---|
 | P0 | T0 | crate の修正（課題 1〜4）。e2e テストではないが、最初に直す | なし | 完了 |
 | P0 | T1 | テストの土台、Checker、A（reader なし）、PR の CI | T0 | 完了 |
-| P0 | T2 | B（Blocking の uploader） | T1 | 未着手 |
+| P0 | T2 | B（Blocking の uploader） | T1 | 進行中 |
 | P0 | T3 | D1 / D2（再起動） | T2。T3d は課題 1 の (b) の方針にも依存 | 未着手 |
 | P1 | T4 | C（overwrite）、cold read の統計 | T2（consumer の thread を使う） | 未着手 |
 | P1 | T5 | S（soak）、`nightly.yml` | T2、T4（S2 の viewer で Lossy の判定を使う） | 未着手 |
@@ -569,7 +569,7 @@ e2e の harness は使わず、小さな再現テストを `src/tests/` に置�
 
 #### T2 の内訳（P0）: B
 
-- [ ] T2a. 擬似 uploader（`linger` あり）と B2。全件の一致、durable の位置、開き直した後の commit、`verify_disk` を確かめる（§3 B）
+- [x] T2a. 擬似 uploader（`linger` あり）と B2。全件の一致、durable の位置、開き直した後の commit、`verify_disk` を確かめる（§3 B）
 - [ ] T2b. B1、B3、B4 と、hot / cold / reader 待ちの空振り防止。segment size と runway の条件も変える（§2.5、§4）
 - [ ] T2c. `linger` なしの uploader。shutdown が timeout を待たずに終わり、全件の commit が永続化されることを確かめる（T0b の確認。課題 3 は T0c の小さなテストで足りるので、e2e には入れない）
 

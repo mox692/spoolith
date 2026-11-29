@@ -6,3 +6,4 @@
 
 mod harness;
 mod persist;
+mod upload;
