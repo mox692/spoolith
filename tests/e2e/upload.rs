@@ -97,7 +97,7 @@ fn fast_uploader(shape: Shape, visibility: Visibility, change: fn(&mut Config)) 
                 visibility,
                 // never reached, so it uploads because it does not wait any longer
                 max_bytes: usize::MAX,
-                linger: Duration::from_millis(5),
+                linger: Some(Duration::from_millis(5)),
                 delay: Delay::Fixed(Duration::ZERO),
                 max_batch_bytes: 64 * KIB,
                 capacity: 4,
@@ -161,7 +161,7 @@ fn slow(max_bytes: usize, delay: Delay) -> Uploader {
     Uploader {
         visibility: Visibility::Durable,
         max_bytes,
-        linger: Duration::from_millis(20),
+        linger: Some(Duration::from_millis(20)),
         delay,
         max_batch_bytes: max_bytes / 4,
         capacity: 2,
@@ -247,4 +247,49 @@ fn stopping_uploader_small() {
 #[test]
 fn stopping_uploader_medium() {
     stopping_uploader(MEDIUM, 40 * MIB, 256 * KIB, Duration::from_millis(150));
+}
+
+/// The uploader does not linger, so it uploads and commits the last records only once the
+/// subscription has ended. The shutdown waits for that commit: the subscription must end before
+/// the shutdown does, or each would wait for the other until the timeout.
+fn no_linger(shape: Shape, bytes: u64) {
+    const TIMEOUT: Duration = Duration::from_secs(20);
+    watchdog::run(move |ctx| {
+        for visibility in [Visibility::Durable, Visibility::Written] {
+            for lengths in each_length(shape) {
+                let uploader = Uploader {
+                    visibility,
+                    // 3 uploads take 6/7 of the records and a few batches, which are small
+                    // compared to the last 1/7
+                    max_bytes: bytes as usize * 2 / 7,
+                    linger: None,
+                    delay: Delay::Fixed(Duration::from_millis(5)),
+                    max_batch_bytes: shape.segment_size as usize,
+                    capacity: 4,
+                };
+                let mut cfg = config(ctx, shape);
+                cfg.shutdown_timeout = TIMEOUT;
+                let (stats, uploads) = upload(ctx, &cfg, lengths, bytes, Pace::Free, uploader);
+                assert_eq!(
+                    (uploads.uploads, uploads.at_end, uploads.lingered),
+                    (4, 1, 0),
+                    "the last records were not left for the end: {uploads:?}"
+                );
+                assert!(
+                    stats.shutdown < TIMEOUT / 2,
+                    "the shutdown waited for the timeout: {stats:?}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn no_linger_small() {
+    no_linger(SMALL, MIB);
+}
+
+#[test]
+fn no_linger_medium() {
+    no_linger(MEDIUM, 40 * MIB);
 }
