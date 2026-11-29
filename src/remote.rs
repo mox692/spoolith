@@ -55,7 +55,8 @@ pub enum Event {
     Lagged {
         skipped_bytes: u64,
     },
-    /// Reading failed (a corrupt record). The subscription ends after this.
+    /// Reading failed: a corrupt record, or reading from disk failed even after retries. The
+    /// subscription ends after this.
     Error(ReadError),
 }
 
@@ -195,6 +196,8 @@ async fn pump(mut reader: Reader, tx: mpsc::Sender<Event>, max_batch_bytes: usiz
                 Ok(0) => continue,
                 Ok(_) => break Event::Data(batch),
                 Err(ReadError::Lagged { skipped_bytes }) => break Event::Lagged { skipped_bytes },
+                // the ring closed while the reader was behind the memory window
+                Err(ReadError::Closed) => return,
                 Err(e) => {
                     permit.send(Event::Error(e));
                     return;

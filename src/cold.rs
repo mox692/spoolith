@@ -17,8 +17,13 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use crate::frame::{FRAME_HDR, frame_len};
+use tokio::sync::oneshot::error::TryRecvError;
+
 use crate::io::ReadDone;
 use crate::ring::{Inner, ReadError};
+
+/// Times a failed read from disk is requested again before the reader gets `ReadError::Io`.
+const COLD_READ_RETRIES: u32 = 2;
 
 /// The next step of a reader in the cold range.
 pub(crate) enum ColdRead {
@@ -48,6 +53,8 @@ pub(crate) struct ColdCursor {
 struct Inflight {
     seg: u64,
     state: State,
+    /// Failed reads of this chunk so far.
+    retries: u32,
     _slot: InflightSlot,
 }
 
@@ -106,20 +113,16 @@ impl ColdCursor {
         if !self.holds(pos) {
             self.recycle_current();
             self.issue();
-            let Some(front) = self.inflight.front_mut() else {
+            if self.inflight.is_empty() {
+                return if inner.is_open() {
+                    Ok(ColdRead::Pending)
+                } else {
+                    Err(ReadError::Closed)
+                };
+            }
+            debug_assert_eq!(self.inflight[0].seg, seg, "chunks are taken in order");
+            if self.poll_front(None).is_pending() {
                 return Ok(ColdRead::Pending);
-            };
-            debug_assert_eq!(front.seg, seg, "chunks are taken in order");
-            if let State::Pending(rx) = &mut front.state {
-                match rx.try_recv() {
-                    Ok(res) => front.state = State::Done(res),
-                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                        return Ok(ColdRead::Pending);
-                    }
-                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                        front.state = State::Done(Err(io::Error::other("the read thread exited")));
-                    }
-                }
             }
             if seg < core.tail() {
                 return Ok(ColdRead::Overwritten);
@@ -152,13 +155,18 @@ impl ColdCursor {
         &chunk.buf[off..off + len]
     }
 
-    /// Ready once `next(pos)` would not return `Pending`.
-    pub fn poll_ready(&mut self, pos: u64, cx: &mut Context<'_>) -> Poll<()> {
+    /// Ready once `next(pos)` would not return `Pending`. `Err(Closed)` once the ring is closed
+    /// and the chunks read before cannot take the reader further.
+    pub fn poll_ready(&mut self, pos: u64, cx: &mut Context<'_>) -> Poll<Result<(), ReadError>> {
         if self.holds(pos) {
-            return Poll::Ready(());
+            return Poll::Ready(Ok(()));
         }
         self.issue();
-        let Some(front) = self.inflight.front_mut() else {
+        if self.inflight.is_empty() {
+            if !self.inner.is_open() {
+                self.stop_waiting();
+                return Poll::Ready(Err(ReadError::Closed));
+            }
             // every reader together has `cold_max_inflight` chunks in flight
             if self.waiting.is_none() {
                 self.inner
@@ -169,19 +177,43 @@ impl ColdCursor {
                 .cold_waiters
                 .register(&mut self.waiting, cx.waker());
             return Poll::Pending;
-        };
-        if let State::Pending(rx) = &mut front.state {
-            match Pin::new(rx).poll(cx) {
-                Poll::Ready(res) => {
-                    front.state = State::Done(
-                        res.unwrap_or_else(|_| Err(io::Error::other("the read thread exited"))),
-                    )
-                }
-                Poll::Pending => return Poll::Pending,
-            }
         }
         self.stop_waiting();
-        Poll::Ready(())
+        self.poll_front(Some(cx)).map(Ok)
+    }
+
+    /// Ready once the first chunk in flight is read, or failed `COLD_READ_RETRIES + 1` times. A
+    /// failed read is requested again at once. Without `cx`, only checks.
+    fn poll_front(&mut self, mut cx: Option<&mut Context<'_>>) -> Poll<()> {
+        let inner = self.inner.clone();
+        let front = self.inflight.front_mut().expect("a chunk in flight");
+        loop {
+            let State::Pending(rx) = &mut front.state else {
+                return Poll::Ready(());
+            };
+            let res = match cx.as_deref_mut() {
+                Some(cx) => match Pin::new(rx).poll(cx) {
+                    Poll::Ready(res) => res.ok(),
+                    Poll::Pending => return Poll::Pending,
+                },
+                None => match rx.try_recv() {
+                    Ok(res) => Some(res),
+                    Err(TryRecvError::Empty) => return Poll::Pending,
+                    Err(TryRecvError::Closed) => None,
+                },
+            };
+            let res = res.unwrap_or_else(|| Err(io::Error::other("the read thread exited")));
+            match res {
+                // the read threads are gone once the ring is closed: retrying would fail again
+                Err(_) if front.retries < COLD_READ_RETRIES && inner.is_open() => {
+                    front.retries += 1;
+                    let buf = inner.take_cold_buf();
+                    let disk_off = inner.core.geometry().disk_off(front.seg);
+                    front.state = State::Pending(inner.submit_cold_read(disk_off, buf));
+                }
+                res => front.state = State::Done(res),
+            }
+        }
     }
 
     /// Requests chunks ahead of the reader, up to `cold_readahead` for this reader and
@@ -196,19 +228,14 @@ impl ColdCursor {
             && inner.cold_inflight.get() < inner.cold_max_inflight
             && self.next_issue < inner.core.mem_low()
             && (self.inflight.is_empty() || inner.cold_starved.get() == 0)
+            && inner.is_open()
         {
             let seg = self.next_issue;
-            // TODO: allocate the buffers aligned to the block size once reads use O_DIRECT,
-            // which requires it. Buffered reads do not care.
-            let buf = inner
-                .cold_bufs
-                .borrow_mut()
-                .pop()
-                .unwrap_or_else(|| vec![0; geo.seg_size() as usize].into_boxed_slice());
-            let rx = inner.cold_reads.submit_read(geo.disk_off(seg), buf);
+            let rx = inner.submit_cold_read(geo.disk_off(seg), inner.take_cold_buf());
             self.inflight.push_back(Inflight {
                 seg,
                 state: State::Pending(rx),
+                retries: 0,
                 _slot: InflightSlot::new(inner),
             });
             self.next_issue += geo.seg_size();
@@ -241,5 +268,25 @@ impl Drop for ColdCursor {
     fn drop(&mut self) {
         self.recycle_current();
         self.stop_waiting();
+    }
+}
+
+impl Inner {
+    fn take_cold_buf(&self) -> Box<[u8]> {
+        // TODO: allocate the buffers aligned to the block size once reads use O_DIRECT, which
+        // requires it. Buffered reads do not care.
+        self.cold_bufs
+            .borrow_mut()
+            .pop()
+            .unwrap_or_else(|| vec![0; self.core.geometry().seg_size() as usize].into_boxed_slice())
+    }
+
+    /// Only while the ring is open: the read threads are closed with it.
+    fn submit_cold_read(&self, disk_off: u64, buf: Box<[u8]>) -> ReadDone {
+        self.cold_reads
+            .borrow()
+            .as_ref()
+            .expect("the read threads are closed")
+            .submit_read(disk_off, buf)
     }
 }

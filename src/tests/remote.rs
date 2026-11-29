@@ -9,10 +9,10 @@ use tokio::task::{spawn_local, yield_now};
 use super::ring::{config, new_disk, open, runtime};
 use super::{MAX_PAYLOAD, Records, SimRing, payload};
 use crate::config::Config;
-use crate::io::sim::{SimDisk, SimRng};
+use crate::io::sim::{HeldReads, SimDisk, SimRng};
 use crate::reader::{ReaderKind, ReaderOptions, StartAt};
 use crate::remote::{Event, RingHandle, SubscribeOptions, Subscription};
-use crate::ring::{AppendError, Ring};
+use crate::ring::{AppendError, ReadError, Ring};
 
 const _: () = {
     const fn send<T: Send>() {}
@@ -231,4 +231,85 @@ fn subscribe_fails_after_the_driver_stops() {
         .block_on(handle.subscribe(SubscribeOptions::default()))
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+}
+
+/// A subscription behind the memory window gets what was read from disk before the shutdown,
+/// then ends: no error, since nothing more will come
+#[test]
+fn lagging_subscription_ends_at_shutdown() {
+    let cfg = config(2, 16, 1);
+    let disk = new_disk(&cfg);
+    with_ring(&cfg, &disk, async |ring| {
+        let mut oracle = Vec::new();
+        for i in 0..8 {
+            let p = payload(i, MAX_PAYLOAD);
+            oracle.push((ring.append(&p).await.unwrap(), p));
+        }
+        let mut sub = ring
+            .handle()
+            .subscribe(SubscribeOptions {
+                reader: oldest(ReaderKind::Lossy, None),
+                max_batch_bytes: 1,
+                capacity: 1,
+            })
+            .await
+            .unwrap();
+        // the pump is reading from disk, with chunks requested ahead
+        let mut got = match within_timeout(sub.recv()).await {
+            Some(Event::Data(batch)) => batch.len(),
+            e => panic!("unexpected {e:?}"),
+        };
+        ring.shutdown().await.unwrap();
+        while let Some(event) = within_timeout(sub.recv()).await {
+            match event {
+                Event::Data(batch) => got += batch.len(),
+                e => panic!("unexpected {e:?}"),
+            }
+        }
+        assert!(
+            got < oracle.len(),
+            "only the chunks read before the shutdown"
+        );
+    });
+}
+
+/// Reading from disk that keeps failing ends the subscription with `Event::Error`
+#[test]
+fn read_error_ends_subscription() {
+    let mut cfg = config(2, 16, 1);
+    cfg.cold_readahead = 1;
+    let disk = new_disk(&cfg);
+    runtime().block_on(async {
+        let reads = HeldReads::new(&disk);
+        let (ring, driver) =
+            Ring::with_backends(&cfg, disk.storage(), Box::new(reads.clone())).unwrap();
+        let driver = spawn_local(driver.run());
+        for i in 0..8 {
+            ring.append(&payload(i, MAX_PAYLOAD)).await.unwrap();
+        }
+        let mut sub = ring
+            .handle()
+            .subscribe(SubscribeOptions {
+                reader: oldest(ReaderKind::Lossy, None),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            within_timeout(async {
+                while reads.len() == 0 {
+                    yield_now().await;
+                }
+            })
+            .await;
+            reads.fail(0);
+        }
+        match within_timeout(sub.recv()).await {
+            Some(Event::Error(ReadError::Io { kind })) => assert_eq!(kind, io::ErrorKind::Other),
+            e => panic!("unexpected {e:?}"),
+        }
+        assert!(within_timeout(sub.recv()).await.is_none());
+        ring.shutdown().await.unwrap();
+        driver.await.unwrap().unwrap();
+    });
 }
