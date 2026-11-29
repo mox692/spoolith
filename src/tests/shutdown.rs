@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::frame::frame_len;
 use crate::io::sim::{SimDisk, SimRng};
 use crate::reader::{ReaderOptions, StartAt};
-use crate::remote::{Event, SubscribeOptions};
+use crate::remote::{Delivery, Event, SubscribeOptions};
 use crate::ring::Ring;
 
 /// Long enough never to end a wait in these tests, unless they test it
@@ -75,6 +75,7 @@ fn waits_for_a_named_subscription() {
                 let mut sub = handle
                     .subscribe(SubscribeOptions {
                         reader: oldest(Some("remote")),
+                        delivery: Delivery::Copy,
                         max_batch_bytes: 1,
                         capacity: 1,
                     })
