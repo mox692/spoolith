@@ -32,7 +32,11 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned: the counts are compared with those recorded by earlier runs, and another
+      # compiler changes them. Update it in a PR of its own.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y valgrind
       # the runner must have the same version as the gungraun dev-dependency
