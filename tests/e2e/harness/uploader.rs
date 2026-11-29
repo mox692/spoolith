@@ -35,8 +35,9 @@ pub struct Uploader {
     pub visibility: Visibility,
     /// Uploads once the payloads add up to this,
     pub max_bytes: usize,
-    /// or this long after the first one came.
-    pub linger: Duration,
+    /// or this long after the first one came. Without it, what does not add up to `max_bytes`
+    /// waits for the end.
+    pub linger: Option<Duration>,
     pub delay: Delay,
     pub max_batch_bytes: usize,
     pub capacity: usize,
@@ -54,6 +55,8 @@ pub struct Uploads {
     pub not_durable: u64,
     /// Uploads that did not wait for more any longer.
     pub lingered: u64,
+    /// Uploads after the last event, so the last one if there is any.
+    pub at_end: u64,
 }
 
 struct State<'a> {
@@ -62,7 +65,7 @@ struct State<'a> {
     sub: Subscription,
     rng: Rng,
     /// Received but not uploaded: the size, the end, and when to upload it at the latest.
-    pending: Option<(usize, u64, Instant)>,
+    pending: Option<(usize, u64, Option<Instant>)>,
     stats: Uploads,
 }
 
@@ -134,6 +137,7 @@ impl Uploader {
                 state.add(bytes, end).await;
             }
             // nothing more comes, so there is no need to wait for more
+            state.stats.at_end = u64::from(state.pending.is_some());
             state.upload().await;
             (checker, state.stats)
         })
@@ -143,7 +147,7 @@ impl Uploader {
 impl State<'_> {
     /// The next event. Uploads when it is time to while waiting.
     async fn next(&mut self) -> Option<Event> {
-        if let Some((_, _, deadline)) = self.pending {
+        if let Some((_, _, Some(deadline))) = self.pending {
             // `timeout_at` alone never times out while there is always something to receive
             if Instant::now() < deadline
                 && let Ok(event) = timeout_at(deadline, self.sub.recv()).await
@@ -157,7 +161,7 @@ impl State<'_> {
     }
 
     async fn add(&mut self, bytes: usize, end: u64) {
-        let deadline = Instant::now() + self.uploader.linger;
+        let deadline = self.uploader.linger.map(|l| Instant::now() + l);
         let (sum, _, deadline) = self.pending.unwrap_or((0, 0, deadline));
         self.pending = Some((sum + bytes, end, deadline));
         if sum + bytes >= self.uploader.max_bytes {

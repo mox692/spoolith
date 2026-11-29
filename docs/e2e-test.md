@@ -258,7 +258,7 @@ producer ──▶ ring thread ──▶ ring-flush ──▶ file
 - `linger` の期限は、受信する前にも確認する。`timeout_at` は先に `recv()` を調べるので、受信が途切れないと期限が過ぎても気づかない（実際に起きた）。
 - upload 時間は、固定、ばらつきあり、ときどき長く止まる、の 3 種類。ばらつきは seed から決める。
 - upload は 1 本ずつ行う。並列にする場合は、**連続して完了したところまで**しか commit してはいけない。`commit` は最大値を記録するので、後の batch を先に commit すると、前の batch が失敗したときに再送されなくなる。
-- `linger` なしのケースも 1 つ用意する（課題 2 の再発防止）。shutdown が timeout を待たずに終わり、全件の commit が永続化されることを確かめる。
+- `linger` なしのケースも 1 つ用意する（課題 2 の再発防止）。shutdown が timeout を待たずに終わり、全件の commit が永続化されることを確かめる。必ず端数が残るように `max_bytes` を全体の 2/7 にし、最後の upload が `None` の後だったことも調べる。
 
 | ケース | 内容 | 空振り防止 |
 |---|---|---|
@@ -513,7 +513,7 @@ CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECK
 |---|---|---|---|---|
 | P0 | T0 | crate の修正（課題 1〜4）。e2e テストではないが、最初に直す | なし | 完了 |
 | P0 | T1 | テストの土台、Checker、A（reader なし）、PR の CI | T0 | 完了 |
-| P0 | T2 | B（Blocking の uploader） | T1 | 進行中 |
+| P0 | T2 | B（Blocking の uploader） | T1 | 完了 |
 | P0 | T3 | D1 / D2（再起動） | T2。T3d は課題 1 の (b) の方針にも依存 | 未着手 |
 | P1 | T4 | C（overwrite）、cold read の統計 | T2（consumer の thread を使う） | 未着手 |
 | P1 | T5 | S（soak）、`nightly.yml` | T2、T4（S2 の viewer で Lossy の判定を使う） | 未着手 |
@@ -572,7 +572,7 @@ e2e の harness は使わず、小さな再現テストを `src/tests/` に置�
 
 - [x] T2a. 擬似 uploader（`linger` あり）と B2。全件の一致、durable の位置、開き直した後の commit、`verify_disk` を確かめる（§3 B）
 - [x] T2b. B1、B3、B4 と、hot / cold / reader 待ちの空振り防止。segment size と runway の条件も変える（§2.5、§4）
-- [ ] T2c. `linger` なしの uploader。shutdown が timeout を待たずに終わり、全件の commit が永続化されることを確かめる（T0b の確認。課題 3 は T0c の小さなテストで足りるので、e2e には入れない）
+- [x] T2c. `linger` なしの uploader。shutdown が timeout を待たずに終わり、全件の commit が永続化されることを確かめる（T0b の確認。課題 3 は T0c の小さなテストで足りるので、e2e には入れない）
 
 #### T3 の内訳（P0）: D1 / D2
 
@@ -631,4 +631,4 @@ e2e の harness は使わず、小さな再現テストを `src/tests/` に置�
 1. **課題 1 の (b)（欠損自体を防ぐ）を採用するか**。(a) では欠損に気づけるだけで、防げない。提案: どの reader のためにいつまで tail を止めるかと、ヘッダの変更を設計してから判断する。T1〜T3c は、決める前に進められる。
 2. **`RingStats` に `cold_reads` と `cold_discarded` を追加してよいか**（T4c）。提案: 追加する。ないと、C2a で I6 による破棄が起きたことを確かめられない。
 3. **nightly をどこで動かすか**。候補は GitHub-hosted runner とベンチ用の固定マシン。soak は 2 テストで最大 32 GiB 書く。提案: 固定マシンではベンチの計測や SSD の寿命に影響するので、GitHub-hosted runner で始める。
-4. **PR の時間の上限を 60 秒にしてよいか**。T1d で測ると、A と harness のテストはビルド込みで Linux 8 秒、macOS 7 秒だった（§4.3）。A だけなら十分収まる。B 以降を足すたびに測り直す。
+4. **PR の時間の上限を 60 秒にしてよいか**。T1d で測ると、A と harness のテストはビルド込みで Linux 8 秒、macOS 7 秒だった（§4.3）。T2b までを入れると Linux 18 秒、macOS 20 秒で、60 秒に収まっている。C 以降を足すたびに測り直す。

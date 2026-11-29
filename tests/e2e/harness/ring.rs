@@ -1,7 +1,7 @@
 //! Writes records like a user does: a producer thread sends them to the thread of the ring.
 
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use spoolith::{AppendError, Config, Ring, RingHandle};
 use tokio::sync::{mpsc, oneshot};
@@ -70,6 +70,8 @@ pub struct Stats {
     pub reader_waits: u64,
     /// How often the uploader caught up after a burst.
     pub catch_ups: u64,
+    /// How long the shutdown took, with what was left to upload.
+    pub shutdown: Duration,
 }
 
 /// Opens the ring, writes records until `stop`, and shuts it down.
@@ -120,8 +122,10 @@ pub fn write_and_consume<T: Send>(
                 let driver = spawn_local(driver.run());
                 // an error means that nothing reads, or that the consumer failed: see its join
                 let _ = ready_rx.await;
-                let stats = ingest(&ring, cfg, written, stop, pace, rx).await;
+                let mut stats = ingest(&ring, cfg, written, stop, pace, rx).await;
+                let start = Instant::now();
                 ring.shutdown().await.unwrap();
+                stats.shutdown = start.elapsed();
                 driver.await.unwrap().unwrap();
                 stats
             });
