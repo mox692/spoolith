@@ -249,14 +249,17 @@ fn shutdown_stops_reading_from_disk() {
         append_n(&ring, &mut oracle, 8, MAX_PAYLOAD).await;
         let mut reader = ring.reader(oldest()).unwrap();
         let mut idle = ring.reader(oldest()).unwrap();
-        // requests segments 0 and 1, which the read threads finish before they exit
-        let _ = read_one(&mut reader);
+        // requests segments 0 and 1, which the read threads finish before they exit. A thread
+        // may already have finished segment 0 (Miri switches threads often): the reader then
+        // took it and requested segment 2 instead
+        let first = read_one(&mut reader).unwrap();
+        let requested = if first.is_some() { 3 } else { 2 };
         ring.shutdown().await.unwrap();
         driver.await.unwrap().unwrap();
         // joined: they finished the requested reads
         assert!(ring.inner.cold_reads.borrow().is_none());
 
-        let mut got = Vec::new();
+        let mut got: Vec<_> = first.into_iter().collect();
         loop {
             match read_one(&mut reader) {
                 Ok(Some(r)) => got.push(r),
@@ -267,7 +270,7 @@ fn shutdown_stops_reading_from_disk() {
                 }
             }
         }
-        assert_eq!(got, oracle[..2]);
+        assert_eq!(got, oracle[..requested]);
         assert_eq!(reader.ready().await, Err(ReadError::Closed));
         assert_eq!(read_one(&mut idle), Err(ReadError::Closed));
         assert_eq!(idle.ready().await, Err(ReadError::Closed));
