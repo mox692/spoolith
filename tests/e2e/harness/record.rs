@@ -66,6 +66,17 @@ impl Records {
         }
     }
 
+    /// How many records, from the first one, take up at least `bytes` with their headers but
+    /// without the padding at the end of segments.
+    pub fn count_for(&self, bytes: u64) -> u64 {
+        let (mut id, mut sum) = (0, 0);
+        while sum < bytes {
+            sum += 8 + self.len(id).next_multiple_of(8) as u64;
+            id += 1;
+        }
+        id
+    }
+
     /// Replaces the contents of `out` with the payload of record `id`.
     pub fn fill(&self, id: u64, out: &mut Vec<u8>) {
         let len = self.len(id);

@@ -1,6 +1,6 @@
 //! Checks what is on disk after a shutdown.
 
-use spoolith::{Config, ReaderKind, ReaderOptions, StartAt};
+use spoolith::{Config, ReaderKind, ReaderOptions, ReaderPosition, StartAt};
 use tokio::task::spawn_local;
 
 use super::checker::Checker;
@@ -8,12 +8,14 @@ use super::ring::Written;
 use super::runtime;
 use super::watchdog::Scenario;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct Verified {
     pub tail: u64,
     pub first_id: u64,
     /// Records that were read from disk by the reader, and not when the ring was opened.
     pub cold: u64,
+    /// The named readers as they were when the ring was opened, so with the commits on disk.
+    pub readers: Vec<ReaderPosition>,
 }
 
 /// Opens the ring again, which does not have the memory of the last run, and checks every record
@@ -29,6 +31,7 @@ pub fn verify_disk(ctx: &Scenario, cfg: &Config, written: &Written) -> Result<Ve
         (ring.durable_pos(), ring.write_pos()),
         (written.end, written.end)
     );
+    let readers = ring.monitor().readers();
     let (tail, mem_low) = (ring.tail(), ring.mem_low());
     let first_id = written
         .index
@@ -74,6 +77,7 @@ pub fn verify_disk(ctx: &Scenario, cfg: &Config, written: &Written) -> Result<Ve
         tail,
         first_id,
         cold,
+        readers,
     })
 }
 
