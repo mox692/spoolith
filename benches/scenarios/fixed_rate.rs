@@ -19,7 +19,7 @@ use std::sync::mpsc as std_mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use spoolith::Ring;
+use spoolith::{Config, Ring};
 use tokio::sync::mpsc;
 
 use crate::common::flush::FlushProbe;
@@ -113,40 +113,46 @@ impl common::Case for Case {
         let path = dir.join("bench.ring");
         let mut cfg = ring::config(&path);
         cfg.flush_interval = self.flush_interval;
-        let out = run(cfg, self.rate, duration)?;
+        let metrics = measure(cfg, self.rate, duration)?;
         // the file is 64 MiB; do not keep one per run until the parent cleans up
         std::fs::remove_file(&path)?;
-
-        let mut metrics = vec![Metric::new(
-            "appends_per_sec",
-            "appends/s",
-            "1/s",
-            0,
-            out.appends as f64 / out.elapsed.as_secs_f64(),
-        )];
-        metrics.extend(out.probe.metrics(out.appends));
-        metrics.extend(out.flush);
-        metrics.push(
-            Metric::new(
-                "batch_mean",
-                "batch",
-                "count",
-                1,
-                out.appends as f64 / out.batches.max(1) as f64,
-            )
-            .json_only(),
-        );
-        metrics.extend(out.batch.metrics("batch", "batch", Unit::Nanos));
-        metrics.extend(out.latency.metrics("lat", "lat", Unit::Micros));
-        metrics.push(Metric::new("stalls", "stalled", "count", 0, out.stalls as f64).json_only());
-        metrics.extend(
-            out.stall
-                .metrics("stall", "stall", Unit::Micros)
-                .into_iter()
-                .map(Metric::json_only),
-        );
         Ok(metrics)
     }
+}
+
+/// Runs the fixed-rate ingest with `cfg` at `rate` frames per second and returns its metrics.
+/// Other scenarios reuse it with their own ring geometry.
+pub fn measure(cfg: Config, rate: u64, duration: Duration) -> io::Result<Vec<Metric>> {
+    let out = run(cfg, rate, duration)?;
+    let mut metrics = vec![Metric::new(
+        "appends_per_sec",
+        "appends/s",
+        "1/s",
+        0,
+        out.appends as f64 / out.elapsed.as_secs_f64(),
+    )];
+    metrics.extend(out.probe.metrics(out.appends));
+    metrics.extend(out.flush);
+    metrics.push(
+        Metric::new(
+            "batch_mean",
+            "batch",
+            "count",
+            1,
+            out.appends as f64 / out.batches.max(1) as f64,
+        )
+        .json_only(),
+    );
+    metrics.extend(out.batch.metrics("batch", "batch", Unit::Nanos));
+    metrics.extend(out.latency.metrics("lat", "lat", Unit::Micros));
+    metrics.push(Metric::new("stalls", "stalled", "count", 0, out.stalls as f64).json_only());
+    metrics.extend(
+        out.stall
+            .metrics("stall", "stall", Unit::Micros)
+            .into_iter()
+            .map(Metric::json_only),
+    );
+    Ok(metrics)
 }
 
 struct Outcome {
@@ -161,7 +167,7 @@ struct Outcome {
     flush: Vec<Metric>,
 }
 
-fn run(cfg: spoolith::Config, rate: u64, duration: Duration) -> io::Result<Outcome> {
+fn run(cfg: Config, rate: u64, duration: Duration) -> io::Result<Outcome> {
     let (tx, mut rx) = mpsc::channel::<Frame>(4096);
     // the producer starts once the ring is open and the probe is running, so the setup does not
     // leave a backlog in the channel; it exits only after the probe has sampled it

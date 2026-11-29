@@ -12,13 +12,22 @@ mod common;
 
 #[cfg(target_os = "linux")]
 mod fixed_rate;
+#[cfg(target_os = "linux")]
+mod memory;
+#[cfg(target_os = "linux")]
+mod open;
 
 #[cfg(target_os = "linux")]
 fn main() {
-    let cases: Vec<Box<dyn common::Case>> = fixed_rate::cases()
-        .into_iter()
-        .map(|c| Box::new(c) as Box<dyn common::Case>)
-        .collect();
+    fn boxed<C: common::Case + 'static>(cases: Vec<C>) -> Vec<Box<dyn common::Case>> {
+        cases
+            .into_iter()
+            .map(|c| Box::new(c) as Box<dyn common::Case>)
+            .collect()
+    }
+    let mut cases = boxed(fixed_rate::cases());
+    cases.extend(boxed(memory::cases()));
+    cases.extend(boxed(open::cases()));
     common::main("scenarios", cases)
 }
 

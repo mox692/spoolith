@@ -132,10 +132,10 @@ impl Ring { pub fn stats(&self) -> RingStats }
 |---|---|---|---|---|
 | P0 | T | **throughput**（既存を拡張）。スロットリング無し | appends/s、MiB/s、cpu_ns_per_append、RSS、stalls | 全層 |
 | P0 | R | **fixed-rate**。CAN 想定の 21 B を 10k / 100k / 1M rec/s で流す（producer は 100 µs ごとに、その時点までに送るべき分を送る）。`flush_interval` は 10 ms / 1 s の 2 通り。producer は ring が開いて計測が始まってから送り始める（open 中に channel に溜まった分が遅延に乗らないように） | **ring / flush / producer の CPU 使用率**、RSS、append バッチのレイテンシと ingest latency の p50 / p99 / p99.9 / max、stall の待ち時間、context switch | 固定マシン |
-| P1 | M | **memory**。M·S を 16 MiB / 256 MiB / 1 GiB、D を M の 4 倍 / 64 倍で開き、R の 100k rec/s を流す | RSS 定常値と HWM（M·S との差分）、D に依存しないこと、heap live bytes、allocs_per_append | 固定マシン |
+| P1 | M | **memory**。M·S を 16 MiB / 256 MiB / 1 GiB、D を M の 4 倍 / 64 倍で開き、R の 100k rec/s を流す。1 GiB × 64（64 GiB のファイル）は除く（4 倍から 64 倍への変化で D への依存は分かるため）。ファイルは事前確保するので、DIR に最大 16 GiB の空きが要る | RSS 定常値と HWM、`rss_over_ring`（RSS − M·S）、D に依存しないこと、heap peak、allocs_per_append | 固定マシン |
 | P1 | F | **flush profile**。T と R の中で `RingStats` を集計したもの（`metrics` feature） | flush サイズ分布、flush レイテンシ分布、flush/s | 固定マシン |
 | P1 | I | **instruction count**（§4.2）。I/O 無し・単一スレッドの区間 | 命令数、推定サイクル | PR |
-| P2 | O | **open / recovery**。clean shutdown 後と、kill（SIGKILL）後に `Ring::open` | open の所要時間、warm_segments ごとの差 | 固定マシン |
+| P2 | O | **open / recovery**。ring を一周分埋めてから、clean shutdown した状態と、crash した状態（最後の flush までは disk にあるが、ヘッダは clean でない）で `Ring::open` を 1 回計る。crash は、flush の完了後に driver を shutdown せずに drop して作る（ring は Failed になり、それ以上何も書かない）。`warm_segments` 0 / 1 / 16 × page cache warm / cold。cold は `posix_fadvise(DONTNEED)` で file を page cache から落とす（sync 済みの clean な page なので root 不要。tmpfs では効かない） | open の所要時間（メモリの確保と prefault、warm segment の読み込みを含む）、lost_bytes | 固定マシン |
 | P2 | D | **reader**（Step 4a 以降、待機は 4b 以降）。reader 0 / 1 / 4 本で T と R | read のスループット、writer の appends/s と CPU への影響、append → durable（Durable reader で計測） | 固定マシン |
 | P2 | S | **soak**。R の 100k rec/s を 30 分 | RSS・スループット・flush レイテンシのドリフト、Dirty の推移 | 週次 |
 
@@ -160,7 +160,7 @@ benches/
   throughput/          # T。main.rs は OS の切り替え（§3.4）だけで、本体は bench.rs
     main.rs  bench.rs
   scenarios/           # R / M / O / D / S（harness = false、throughput と同じ構成）
-    main.rs  fixed_rate.rs
+    main.rs  fixed_rate.rs  memory.rs  open.rs
   instructions/        # §4.2 の instruction count（iai-callgrind 系）
   common/              # 各ベンチから #[path = "../common/mod.rs"] で読み込む
     mod.rs             # Case trait、CLI、繰り返し、子プロセス起動、表 / JSON 出力
