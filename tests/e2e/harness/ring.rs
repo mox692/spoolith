@@ -22,10 +22,10 @@ pub struct Written {
     pub index: SegmentIndex,
     /// The id after the last record appended.
     pub next_id: u64,
-    /// The write position at the last shutdown.
+    /// The write position to expect when the file is opened again.
     pub end: u64,
-    /// The file has been opened and shut down.
-    created: bool,
+    /// The last run ended with a clean shutdown.
+    pub clean: bool,
 }
 
 impl Written {
@@ -35,7 +35,7 @@ impl Written {
             index: SegmentIndex::new(seg_size.into()),
             next_id: 0,
             end: 0,
-            created: false,
+            clean: false,
         }
     }
 }
@@ -116,7 +116,7 @@ pub fn write_and_consume<T: Send>(
             let (ring, driver) = ctx.open(cfg);
             let _ = handle_tx.send(ring.handle());
             let info = ring.recovery_info();
-            assert_eq!((info.clean_shutdown, info.lost_bytes), (written.created, 0));
+            assert_eq!((info.clean_shutdown, info.lost_bytes), (written.clean, 0));
             assert_eq!(ring.write_pos(), written.end);
             let stats = runtime().block_on(async {
                 let driver = spawn_local(driver.run());
@@ -131,7 +131,7 @@ pub fn write_and_consume<T: Send>(
             });
             assert_eq!(ring.durable_pos(), ring.write_pos());
             written.end = ring.write_pos();
-            written.created = true;
+            written.clean = true;
             stats
         });
         let stats = join(ring);
