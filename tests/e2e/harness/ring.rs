@@ -205,7 +205,7 @@ async fn wait_for_uploader(ring: &Ring, distance: u64) {
 }
 
 /// The uploader is so far behind that the writer cannot enter the next segment.
-fn uploader_blocks(ring: &Ring, cfg: &Config) -> bool {
+pub fn uploader_blocks(ring: &Ring, cfg: &Config) -> bool {
     let seg = u64::from(cfg.segment_size);
     let history = u64::from(cfg.disk_segments - 1 - cfg.runway_segments) * seg;
     let next_tail = ring
