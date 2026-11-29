@@ -87,6 +87,8 @@ scripts/bench/run.sh --out /tmp/try.json --bench throughput --filter '*/direct/1
 scripts/bench/publish.sh --register         # ここで初めて gh-pages に書く
 ```
 
+数分待って、https://mox692.github.io/spoolith/ のマシンの一覧に出ることを確認する。gh-pages には入っているのにサイトに出なければ、deploy key での push で Pages の build が起動していない。その場合、結果は次に master へ push されて build が走るまでサイトに出ない。
+
 ## 7. 定期実行
 
 ```sh

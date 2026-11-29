@@ -182,6 +182,8 @@ scripts/bench/
   nightly.sh           # L3: 定期実行の入口（§5.4）
   publish.sh           # L3: 登録・結果・失敗を gh-pages ブランチへ push（§5.4）
   systemd/             # L3: service と timer
+  pages/               # 可視化ページのソース（§5.3）
+  deploy_pages.sh      # pages/ を gh-pages ブランチへコピーする（CI の site job）
 ```
 
 ### 3.2 CLI
@@ -333,7 +335,7 @@ L1 と L3 の結果は、どちらも **spoolith 本体の `gh-pages` ブラン�
 ```
 gh-pages ブランチ/
   .nojekyll                          # Jekyll の処理を止め、ファイルをそのまま公開する
-  index.html  app.js                 # 可視化ページ（§5.3、ビルド不要の静的ファイル）
+  index.html  style.css  *.js        # 可視化ページ（§5.3、ビルド不要の静的ファイル）
   machines.json                      # 登録済みのマシン一覧 [{ "id", "label", "registered" }]
   machines/
     nvme-01/
@@ -369,14 +371,24 @@ gh-pages ブランチ/
 
 ### 5.3 可視化
 
-github-action-benchmark は Actions の中で動く前提で、グラフもマシンごとの別ページになり重ねて比較できない。B ではこれを使わず、`machines/*/runs.json` を読む小さな静的ページを置く（Chart.js か uPlot を CDN から読み込む。ビルドの手順は無し）。
+github-action-benchmark は Actions の中で動く前提で、グラフもマシンごとの別ページになり重ねて比較できない。L3 では使わず、`machines/*/runs.json` と `raw/` を読む小さな静的ページを置く。
 
-- **時系列**: ケース（`fixed-rate/channel/21B/...`）と指標（`ring_cpu_util` など）を選ぶと、**マシンごとに 1 本の線**を描く。横軸は master の commit 時刻。点には median、エラーバーに min / max を出す。
-- **表示切り替え: 絶対値 / 基準比**: マシンの性能が違うと絶対値の線は離れてしまうので、「各マシンの基準 commit（既定は表示範囲内の最初の run）を 1.0 とした比」でも表示できるようにする。こうすると「同じ commit で全マシンが同じ向きに動いたか」が分かる。
-- **commit を固定した比較**: commit を 1 つ選ぶと、その commit を計測した全マシンの値を棒グラフで並べる。
-- **変化点の表示**: `env` の kernel / rustc などが前回と違う run には縦線を引き、tooltip に差分を出す。数値の変化が自分のコードによるものか環境によるものかを見分けるため。
-- **警告**: `runs.json` の `alerts`（§7）がある点を強調表示する。`status.json` が失敗なら、マシン一覧に表示する。
-- L1（命令数）は GitHub-hosted の job から github-action-benchmark で `instructions/` に書き、トップページからリンクする。
+- **ソースは master の `scripts/bench/pages/`** に置き（gh-pages を直接編集しない）、master への push のたびに `bench.yml` の `site` job が `deploy_pages.sh` で gh-pages へコピーする。machines/ や instructions/ には触らない。
+  - `model.js`: 計算だけ（系列、基準比、変化点、軸）。DOM に触らない。
+  - `app.js`: 読み込み、描画、操作。
+- **ライブラリは使わない**（グラフは SVG を直接描く）。CDN から script を読まないので、CSP で自分のサイトのファイルだけに制限できる。ビルドの手順も無い。結果のファイルから来る文字列は `textContent` でだけ表示し、HTML として解釈させない。
+- **時系列**: ケースと指標を選ぶと、**マシンごとに 1 本の線**を描く。横軸は commit 時刻。点は median、ひげは min / max。最初に表示するのは fixed-rate（100k rec/s、10 ms）の `ring_cpu_ns_per_append`。固定レートでは CPU 使用率に比例し、`ring_cpu_util` と違って alerts の対象（§7）なので、警告の印が付く。
+- **範囲**: 直近 30（既定）/ 90 / 365 commit、または全部。日数ではなく commit 数にしたのは、master がしばらく動かなくても空にならず、読み込む量も抑えられるため（結果は 1 回分で約 160 KB、gzip で約 30 KB）。結果は publish 後に変わらないので、ブラウザの cache を使う。
+- **絶対値 / 基準比**: 基準比では、各マシンの値を基準 commit の値で割る。基準は範囲内の最初の結果（既定）か、選んだ commit。基準の値が無い、または 0 のマシンは描かず、その旨を表示する。
+- **commit を固定した比較**: グラフをクリックするか一覧から commit を選ぶと、その commit を計測した全マシンを棒グラフで並べる（1 台だけなら数値を表示する）。
+- **変化点**: kernel、rustc、governor などの `env` や計測設定（秒数、繰り返し）が、同じマシンの前回の計測と違う run に縦線と ◆ を付け、tooltip に差分を出す。実行ごとに変わる `warnings` と、再起動で変わりうる device 名は比べない。
+- **警告**: `alerts` がある点に ▲（悪化）/ ✓（改善）を付ける。全ケースの alerts の一覧もあり、選ぶとそのグラフを開く。マシンの一覧には、最後の実行の成否（`status.json`）と最後の結果の警告を出す。
+- **色**は登録順にマシンへ固定で割り当てる（マシンを隠しても、新しく登録しても、他のマシンの色は変わらない）。色覚の違いでも見分けやすい 8 色を使い、9 台目からは同じ色で点の形を変える。色だけに頼らないように、凡例、線の端のラベル、全部の値の表も用意する。dark mode とスマートフォンに対応し、グラフはキーボードでも操作できる。
+- **表示中の条件は URL の `#` 以降に入る**ので、見ているグラフをリンクで共有できる。
+- 読み込めない結果があっても他は表示し、件数を出す。
+- L1（命令数）は github-action-benchmark が `instructions/` に書き、トップページからリンクする。
+
+**Pages の build**: `GITHUB_TOKEN` での push は Pages の build を起動しない（[GitHub のドキュメント](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)）。そのままだと、L1 の結果もページの更新も gh-pages には入るのにサイトに出ない。そこで `site` job を `instructions` の後に動かし、最後に API で build を依頼する（`pages: write`）。API に必要な権限はドキュメントに書かれていないので、master で初めて動いたときに確認する（失敗したら警告を出す）。deploy key での push（L3）が build を起動するかも書かれていないので、マシンの登録時に確認する（`docs/bench-machine.md`）。
 
 ### 5.4 方式 B の実行と publish
 
@@ -542,7 +554,7 @@ L3 の数値を信頼できるものにするための条件。`scripts/bench/ru
 6. （P1）**L1**: `benches/instructions` と `bench.yml` の `instructions` job。orphan の gh-pages ブランチと Pages の設定（branch の保護は 12）。
 7. （P1）**L2**: `scripts/bench/ab.sh` と `ab` job。
 8. （P1）**L3**: `run.sh` / `publish.sh` / `nightly.sh` / `l3.py` と systemd timer（方式 B）。固定マシンの準備（§6）と登録は `docs/bench-machine.md` の手順で行う。
-9. （P1）**可視化ページ**: gh-pages ブランチの `index.html` / `app.js`（§5.3）。マシンごとの線、基準比、変化点の表示。
+9. （P1）**可視化ページ**: `scripts/bench/pages/` と、gh-pages へコピーして Pages の build を依頼する `site` job（§5.3）。
 10. （P2）**reader（D）**: Step 4b 以降に足す。append → durable の遅延も Durable reader で取り直す。
 11. （P2）**soak（S）**: 週次の schedule を足す。
 12. （P2）**branch の保護**（§5.2）: master は PR 必須・force push と削除の禁止、gh-pages は force push と削除の禁止。repository ruleset でも従来の branch protection rule でもよいが、deploy key が bypass できないことを確かめる。L1 は `GITHUB_TOKEN`（job ごとの一時的な token で、fork の PR では読み取り専用）しか使わないので、無くても動く。必要になるのは L3 で固定マシンに deploy key を置くときなので、8 で鍵を置く前に済ませる。

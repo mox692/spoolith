@@ -74,6 +74,30 @@ jobs:
           fail-on-alert: true
           comment-on-alert: ${{ github.event_name == 'push' }}
 
+  # Updates the benchmark page, and publishes it together with the results of `instructions`.
+  site:
+    needs: instructions
+    # also after a regression: its results are recorded, and should be visible
+    if: ${{ !cancelled() && github.ref == 'refs/heads/master' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/bench/deploy_pages.sh
+      # pushes made with GITHUB_TOKEN do not start a Pages build
+      - name: Request a Pages build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # only one build can run at a time
+          for delay in 20 40 0; do
+            gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds" && exit 0
+            sleep "$delay"
+          done
+          echo "::warning::could not request a Pages build: the site shows old results until the next build"
+
   # L2: the throughput bench of the base and of the PR, alternated on the same runner. Wall-clock
   # numbers on a shared runner are noisy, so this only reports; it never fails the PR. Runs when
   # the PR has the `bench` label.
