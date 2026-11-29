@@ -50,6 +50,11 @@ fn write_once(shape: Shape, bytes: u64, laps: u64) {
             assert_eq!((verified.tail, verified.first_id), (0, 0));
             std::fs::remove_file(&cfg.path).unwrap();
 
+            if bytes > 100 * MIB && matches!(lengths, Lengths::Fixed(_)) {
+                // millions of records take most of the time of all tests, and smaller rings
+                // already lap with them
+                continue;
+            }
             ctx.stage(format!("{shape:?} {lengths:?}: {laps} laps"));
             let cfg = shape.config(&ctx.path(&format!("laps-{i}")));
             let mut written = Written::new(records, shape.segment_size);

@@ -433,6 +433,8 @@ A1 の時間（write と shutdown。open と検査は含まない）:
 
 debug でも、検査（`[tail, head)` だけ）は 0.3 秒以内に終わった。
 
+CI（GitHub-hosted runner、debug）では、最初は `cargo test --test e2e` に Linux で 20 秒、macOS で 21 秒かかった（ビルドを含む）。手元では、その多くが `large` に 21 B のレコードを 655 万件流すケースだった。このケースをやめると、それぞれ 8 秒と 7 秒になった。`large` の 21 B は一周しない場合だけにする（21 B での周回は、`medium` 以下の構成で確かめる）。
+
 | 層 | 実行する場面 | 時間の目安 | 内容 |
 |---|---|---|---|
 | quick | 手元の `cargo test`、PR（Linux / macOS） | debug で合計 60 秒以内 | 各シナリオの代表的な条件。1 テスト数秒、`SyncMode::None` で最大 400 MiB 程度 |
@@ -562,7 +564,7 @@ e2e の harness は使わず、小さな再現テストを `src/tests/` に置�
 - [x] T1a. レコードの生成と検査、Checker、SegmentIndex。Checker が壊れた入力を必ず検出するテストも書く（§2.2、§2.3）
 - [x] T1b. producer、ring thread、`verify_disk`、進捗の監視、seed と config の表示、失敗時の ring ファイルの保存（§2.4、§2.6）
 - [x] T1c. A1 と A2。A1 は 5 つの構成すべて、A2 は `small` / `odd` / `medium` で行う。周回数の検査も入れる（§3 A）
-- [ ] T1d. PR の CI に `cargo test --test e2e` を追加する（Miri からの除外は、ファイルを追加した時点で必要なので T1a で入れた）。A を入れた時点の実行時間を Linux / macOS で測り、1 回の量を決める（§6）
+- [x] T1d. PR の CI に `cargo test --test e2e` を追加する（Miri からの除外は、ファイルを追加した時点で必要なので T1a で入れた）。A を入れた時点の実行時間を Linux / macOS で測り、1 回の量を決める（§6）
 - [ ] T1e. flush の設定、`SyncMode::Data`、`PerRecord` を変えた A（§4.2）
 
 #### T2 の内訳（P0）: B
@@ -628,4 +630,4 @@ e2e の harness は使わず、小さな再現テストを `src/tests/` に置�
 1. **課題 1 の (b)（欠損自体を防ぐ）を採用するか**。(a) では欠損に気づけるだけで、防げない。提案: どの reader のためにいつまで tail を止めるかと、ヘッダの変更を設計してから判断する。T1〜T3c は、決める前に進められる。
 2. **`RingStats` に `cold_reads` と `cold_discarded` を追加してよいか**（T4c）。提案: 追加する。ないと、C2a で I6 による破棄が起きたことを確かめられない。
 3. **nightly をどこで動かすか**。候補は GitHub-hosted runner とベンチ用の固定マシン。soak は 2 テストで最大 32 GiB 書く。提案: 固定マシンではベンチの計測や SSD の寿命に影響するので、GitHub-hosted runner で始める。
-4. **PR の時間の上限を 60 秒にしてよいか**。CI の debug build の速度はまだ測っていない。T1d で測り、量を調整する。
+4. **PR の時間の上限を 60 秒にしてよいか**。T1d で測ると、A と harness のテストはビルド込みで Linux 8 秒、macOS 7 秒だった（§4.3）。A だけなら十分収まる。B 以降を足すたびに測り直す。
