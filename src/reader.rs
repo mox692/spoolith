@@ -15,6 +15,7 @@ use crate::config::invalid;
 use crate::frame::FRAME_HDR;
 use crate::loom::sync::atomic::Ordering;
 use crate::ring::{Inner, ReadError, ReadGuard, Record, Ring, Wait};
+use crate::shared::SharedSlice;
 
 /// How far a reader can read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -254,6 +255,37 @@ impl Reader {
             }
         }
         Ok(count)
+    }
+
+    /// Shares the next records with other threads without copying them: records of one segment,
+    /// until their payloads add up to at least `max_bytes` (at least one record). Returns
+    /// `Ok(None)` if there is nothing more to read yet.
+    ///
+    /// The slice keeps the writer from reusing its memory, even for a lossy reader: see
+    /// `SharedSlice`. Sharing records read from disk is not supported yet: behind the memory
+    /// window, this fails with `NotInMemory` (`read_with` reads them).
+    pub fn next_shared(&mut self, max_bytes: usize) -> Result<Option<SharedSlice>, ReadError> {
+        self.check_lag()?;
+        let inner = self.inner.clone();
+        let core = &inner.core;
+        let mem_low = core.mem_low();
+        if self.pos.get() < mem_low {
+            return Err(ReadError::NotInMemory { mem_low });
+        }
+        self.cold = None;
+        let end = self.end();
+        while self.pos.get() < end {
+            let pos = self.pos.get();
+            match core.share_hot(pos, end, max_bytes) {
+                Ok(Some(slice)) => {
+                    self.set_pos(slice.end_pos());
+                    return Ok(Some(slice));
+                }
+                Ok(None) => self.set_pos(core.geometry().seg_end(pos)),
+                Err(_) => return Err(ReadError::Corrupt { pos }),
+            }
+        }
+        Ok(None)
     }
 
     /// Waits until there may be something to read: a record, or a `Lagged` error. It can resolve

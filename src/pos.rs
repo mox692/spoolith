@@ -113,6 +113,11 @@ impl Geometry {
         (pos & (self.mem_len() - 1)) as usize
     }
 
+    /// The index of the memory slot that holds the segment of `pos`.
+    pub fn mem_slot(&self, pos: u64) -> usize {
+        self.mem_off(self.seg_start(pos)) / self.seg_size as usize
+    }
+
     pub fn disk_off(&self, pos: u64) -> u64 {
         DATA_OFFSET + (self.seg(pos) % self.disk_segs) * self.seg_size + (pos & (self.seg_size - 1))
     }

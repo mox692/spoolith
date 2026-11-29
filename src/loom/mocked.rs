@@ -5,7 +5,9 @@ pub(crate) mod sync {
     pub(crate) use ::loom::sync::{Arc, Mutex};
 
     pub(crate) mod atomic {
-        pub(crate) use ::loom::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        pub(crate) use ::loom::sync::atomic::{
+            AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+        };
     }
 
     /// Stands in for tokio's `Notify`, which loom cannot see into: tokio uses loom's types only
