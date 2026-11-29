@@ -10,7 +10,7 @@ GitHub Actions を前提とする。目的は「通常のテストを毎 PR で�
 | スレッド | flush thread（`ThreadBackend`）が ring メモリを writer と共有する（設計 §7.4）。cold read 用の thread（`ReadThreads`）は、バッファを move で受け渡す。`CommitHandle` / `RingMonitor` / `RingHandle` / `Subscription` は他 thread から使われる | Miri / TSan の対象（ASan はメモリ安全性だけで、データ競合は検出しない） |
 | atomic | commit の通知（`src/commit.rs` の `committed` / `handles` / `armed`）と、観測用の mirror（`src/monitor.rs`、Relaxed）。lease の `AtomicU32` は未実装（設計 §16.2 の 6a） | commit の通知は loom で検査している。lease も対象にする（6b）。mirror は対象外（§2.7） |
 | I/O | `rustix` で pwrite / fdatasync、`tempfile` を使う file backend テスト | Miri は isolation 無効化が必要 |
-| 既存テスト | unit（`src/**` の `#[cfg(test)]`、`src/tests/*`）、integration（`tests/local_runtime.rs`）、proptest（`crash_sim`、`cold_sim`）、`examples/` | そのまま流用 |
+| 既存テスト | unit（`src/**` の `#[cfg(test)]`、`src/tests/*`）、integration（`tests/local_runtime.rs`、`tests/e2e/`）、proptest（`crash_sim`、`cold_sim`）、`examples/` | そのまま流用 |
 
 ## 2. 実施できるテストの列挙
 
@@ -20,8 +20,9 @@ GitHub Actions を前提とする。目的は「通常のテストを毎 PR で�
 - 備考: 多くは `SimDisk` / `SimStorage`（`io/sim.rs`）を使い、実ファイルに触らない。`SimRing` を使うテストは flush も同じ thread で行うので決定的。`Ring` を使うテストは実際の I/O thread が動くので、thread のタイミングに依存しないように書く。cold read の完了順は `HeldReads` で制御できる。`file_backend` は実ファイルを使う。
 
 ### 2.2 Integration test
-- 対象: `tests/local_runtime.rs`（tokio current-thread + LocalSet 上の実利用）、`examples/local_runtime.rs` のビルド確認。
-- コマンド: `cargo test --test local_runtime` / `cargo build --examples`
+- 対象: `tests/local_runtime.rs`（tokio current-thread + LocalSet 上の実利用）、`tests/e2e/`（大量のデータを流し、全件を検査する。設計は `e2e-test.md`）、`examples/local_runtime.rs` のビルド確認。
+- コマンド: `cargo test --test local_runtime` / `cargo test --test e2e` / `cargo build --examples`
+- `tests/e2e/` は量が多いので、Miri では実行しない（`#![cfg(not(miri))]`）。
 - 備考: 実ファイル（tempfile）と実スレッドを使う。OS 差（Linux / macOS）を見るため matrix に両方入れる。
 
 ### 2.3 Property test（proptest）
