@@ -13,8 +13,8 @@ use super::ring::runtime;
 use super::{MAX_PAYLOAD, payload, small_config};
 use crate::config::{ChecksumMode, Config};
 use crate::io::sim::{HeldReads, SimDisk, SimRng};
-use crate::reader::{LagPolicy, Reader, ReaderOptions, StartAt};
-use crate::ring::{ReadError, Ring};
+use crate::reader::{LagPolicy, Reader, ReaderKind, ReaderOptions, StartAt};
+use crate::ring::{AppendError, ReadError, Ring};
 
 #[derive(Debug, Clone)]
 enum Op {
@@ -24,7 +24,7 @@ enum Op {
     /// Run the i-th held read (modulo the number held)
     RunRead(usize),
     FailRead(usize),
-    NewReader(LagPolicy),
+    NewReader(ReaderKind, LagPolicy),
     Crash,
 }
 
@@ -38,7 +38,8 @@ fn op() -> impl Strategy<Value = Op> {
         4 => prop_oneof![3 => 1usize..300, 1 => 1..3 * MAX_PAYLOAD].prop_map(Op::Read),
         1 => any::<usize>().prop_map(Op::RunRead),
         1 => any::<usize>().prop_map(Op::FailRead),
-        1 => lag_policy().prop_map(Op::NewReader),
+        1 => (prop_oneof![3 => Just(ReaderKind::Lossy), 1 => Just(ReaderKind::Blocking)], lag_policy())
+            .prop_map(|(kind, policy)| Op::NewReader(kind, policy)),
         1 => Just(Op::Crash),
     ]
 }
@@ -89,6 +90,7 @@ struct Sim {
     driver: tokio::task::JoinHandle<std::io::Result<()>>,
     reads: HeldReads,
     reader: Reader,
+    kind: ReaderKind,
     policy: LagPolicy,
     /// Every record written, by position. Records lost in a power loss are removed.
     oracle: BTreeMap<u64, Vec<u8>>,
@@ -100,6 +102,13 @@ fn oldest(lag_policy: LagPolicy) -> ReaderOptions {
         start: StartAt::Oldest,
         lag_policy,
         ..Default::default()
+    }
+}
+
+fn oldest_of(kind: ReaderKind, lag_policy: LagPolicy) -> ReaderOptions {
+    ReaderOptions {
+        kind,
+        ..oldest(lag_policy)
     }
 }
 
@@ -119,6 +128,7 @@ impl Sim {
             driver,
             reads,
             reader,
+            kind: ReaderKind::Lossy,
             policy: AT_TAIL,
             oracle: BTreeMap::new(),
             next_id: 0,
@@ -130,8 +140,25 @@ impl Sim {
             Op::Append(len) => {
                 let p = payload(self.next_id, len);
                 self.next_id += 1;
-                let pos = self.ring.append(&p).await.unwrap();
-                self.oracle.insert(pos, p);
+                loop {
+                    match self.ring.try_append(&p) {
+                        Ok(pos) => {
+                            self.oracle.insert(pos, p);
+                            break;
+                        }
+                        // held by the blocking reader: waiting would never end, as nothing reads
+                        // while this op runs
+                        Err(AppendError::Full)
+                            if self.ring.inner.core.reader_stall_at().is_some() =>
+                        {
+                            break;
+                        }
+                        Err(AppendError::Full) => {
+                            self.ring.flush().await.unwrap();
+                        }
+                        Err(e) => panic!("{e:?}"),
+                    }
+                }
             }
             Op::Flush => {
                 self.ring.flush().await.unwrap();
@@ -140,12 +167,16 @@ impl Sim {
             Op::RunRead(i) if self.reads.len() > 0 => self.reads.run(i % self.reads.len()),
             Op::FailRead(i) if self.reads.len() > 0 => self.reads.fail(i % self.reads.len()),
             Op::RunRead(_) | Op::FailRead(_) => {}
-            Op::NewReader(policy) => {
-                self.reader = self.ring.reader(oldest(policy)).unwrap();
-                self.policy = policy;
+            Op::NewReader(kind, policy) => {
+                // the old reader may be the blocking one holding the writer
+                self.reader = self.ring.reader(oldest(AT_TAIL)).unwrap();
+                self.reader = self.ring.reader(oldest_of(kind, policy)).unwrap();
+                (self.kind, self.policy) = (kind, policy);
             }
             Op::Crash => self.crash(rng).await,
         }
+        // includes: no blocking reader is behind tail
+        self.ring.inner.core.check_invariants();
     }
 
     fn read(&mut self, max: usize) {
@@ -166,6 +197,7 @@ impl Sim {
         match res {
             Ok(n) => assert_eq!(n, got.len()),
             Err(ReadError::Lagged { skipped_bytes }) => {
+                assert_eq!(self.kind, ReaderKind::Lossy, "a blocking reader lagged");
                 assert!(got.is_empty());
                 assert_eq!(self.reader.position(), self.lag_target());
                 assert_eq!(before + skipped_bytes, self.reader.position());

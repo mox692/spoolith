@@ -134,19 +134,19 @@ fn slow_consumer_holds_back_blocking_reader() {
         let writer = spawn_local({
             let ring = ring.clone();
             async move {
-                for i in 0..8 {
+                for i in 0..16 {
                     ring.append(&payload(i, MAX_PAYLOAD)).await?;
                 }
                 Ok::<_, AppendError>(())
             }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
-        // one batch in the channel, one held by the pump, and the writer one segment ahead
+        // the pump has read a batch or two, and the writer is at most 5 segments ahead (H = 5)
         assert!(!writer.is_finished());
-        assert!(ring.write_pos() <= 4 * 4096, "write={}", ring.write_pos());
+        assert!(ring.write_pos() <= 8 * 4096, "write={}", ring.write_pos());
 
         let mut got = 0;
-        while got < 8 {
+        while got < 16 {
             match within_timeout(sub.recv()).await.unwrap() {
                 Event::Data(batch) => got += batch.len(),
                 e => panic!("unexpected {e:?}"),
