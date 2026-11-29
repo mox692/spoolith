@@ -11,7 +11,7 @@ use super::{MAX_PAYLOAD, Records, SimRing, TEST_TIMEOUT, payload};
 use crate::config::Config;
 use crate::io::sim::{HeldReads, SimDisk, SimRng};
 use crate::reader::{ReaderKind, ReaderOptions, StartAt};
-use crate::remote::{Event, RingHandle, SubscribeOptions, Subscription};
+use crate::remote::{Batch, Delivery, Event, RingHandle, SubscribeOptions, Subscription};
 use crate::ring::{AppendError, ReadError, Ring};
 
 const _: () = {
@@ -64,11 +64,20 @@ async fn consume(sub: &mut Subscription, count: usize) -> (Records, Vec<usize>) 
     (records, sizes)
 }
 
+#[test]
+fn consumer_on_another_thread() {
+    check_consumer_on_another_thread(Delivery::Copy);
+}
+
+#[test]
+fn consumer_of_shared_batches_on_another_thread() {
+    check_consumer_on_another_thread(Delivery::Shared);
+}
+
 /// A consumer on its own thread and runtime receives every record in order, and its commit is
 /// persisted. The ring shuts down only after the last commit: a commit made after the shutdown
 /// header is written is lost
-#[test]
-fn consumer_on_another_thread() {
+fn check_consumer_on_another_thread(delivery: Delivery) {
     let mut cfg = config(4, 11, 2);
     cfg.flush_interval = Duration::from_millis(5);
     let disk = new_disk(&cfg);
@@ -85,6 +94,7 @@ fn consumer_on_another_thread() {
                 let mut sub = handle
                     .subscribe(SubscribeOptions {
                         reader: oldest(ReaderKind::Lossy, Some("remote")),
+                        delivery,
                         max_batch_bytes: 1000,
                         ..Default::default()
                     })
@@ -126,6 +136,7 @@ fn slow_consumer_holds_back_blocking_reader() {
             .handle()
             .subscribe(SubscribeOptions {
                 reader: oldest(ReaderKind::Blocking, None),
+                delivery: Delivery::Copy,
                 max_batch_bytes: 1,
                 capacity: 1,
             })
@@ -166,6 +177,7 @@ fn slow_consumer_lags_lossy_reader() {
             .handle()
             .subscribe(SubscribeOptions {
                 reader: oldest(ReaderKind::Lossy, None),
+                delivery: Delivery::Copy,
                 max_batch_bytes: 1,
                 capacity: 1,
             })
@@ -253,6 +265,7 @@ fn lagging_subscription_reports_unreachable_at_shutdown() {
             .handle()
             .subscribe(SubscribeOptions {
                 reader: oldest(ReaderKind::Lossy, None),
+                delivery: Delivery::Copy,
                 max_batch_bytes: 1,
                 capacity: 1,
             })
@@ -319,4 +332,112 @@ fn read_error_ends_subscription() {
         ring.shutdown().await.unwrap();
         driver.await.unwrap().unwrap();
     });
+}
+
+fn shared(kind: ReaderKind, capacity: usize) -> SubscribeOptions {
+    SubscribeOptions {
+        reader: oldest(kind, None),
+        delivery: Delivery::Shared,
+        max_batch_bytes: 1,
+        capacity,
+    }
+}
+
+async fn recv_batch(sub: &mut Subscription) -> Batch {
+    match within_timeout(sub.recv()).await {
+        Some(Event::Data(batch)) => batch,
+        e => panic!("unexpected {e:?}"),
+    }
+}
+
+fn contents(batch: &Batch) -> Records {
+    batch.records().map(|r| (r.pos, r.data.to_vec())).collect()
+}
+
+/// With shared batches, even a lossy subscription holds back the writer, through the batches in
+/// the channel and the one the consumer has. Dropping them, or the subscription, releases it
+#[test]
+fn shared_batches_hold_back_the_writer() {
+    let cfg = config(2, 11, 1);
+    let disk = new_disk(&cfg);
+    with_ring(&cfg, &disk, async |ring| {
+        let mut sub = ring
+            .handle()
+            .subscribe(shared(ReaderKind::Lossy, 1))
+            .await
+            .unwrap();
+        let append = || {
+            let ring = ring.clone();
+            spawn_local(async move { ring.append(&payload(0, MAX_PAYLOAD)).await })
+        };
+        // in the channel, on segment 0
+        within_timeout(append()).await.unwrap().unwrap();
+        within_timeout(async {
+            while ring.inner.core.leases().is_free(0) {
+                yield_now().await;
+            }
+        })
+        .await;
+        within_timeout(append()).await.unwrap().unwrap();
+        ring.flush().await.unwrap();
+        let stalled = append();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!stalled.is_finished(), "held by the batch in the channel");
+
+        let batch = recv_batch(&mut sub).await;
+        assert_eq!((batch.len(), batch.is_empty()), (1, false));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!stalled.is_finished(), "held by the batch of the consumer");
+        drop(batch);
+        within_timeout(stalled).await.unwrap().unwrap();
+
+        // the batch of segment 1 is in the channel now, and segment 3 needs its memory
+        within_timeout(async {
+            while ring.inner.core.leases().is_free(1) {
+                yield_now().await;
+            }
+        })
+        .await;
+        ring.flush().await.unwrap();
+        let stalled = append();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!stalled.is_finished());
+        drop(sub);
+        within_timeout(stalled).await.unwrap().unwrap();
+    });
+}
+
+/// A subscription behind the memory window gets shared batches from disk, then from memory. They
+/// stay valid after the ring is gone
+#[test]
+fn shared_batches_from_disk_then_memory() {
+    let cfg = config(2, 16, 1);
+    let disk = new_disk(&cfg);
+    let mut oracle = Vec::new();
+    let batches = with_ring(&cfg, &disk, async |ring| {
+        for i in 0..8 {
+            let p = payload(i, MAX_PAYLOAD);
+            oracle.push((ring.append(&p).await.unwrap(), p));
+        }
+        assert!(ring.mem_low() > 0 && ring.tail() == 0);
+        let mut sub = ring
+            .handle()
+            .subscribe(shared(ReaderKind::Blocking, 4))
+            .await
+            .unwrap();
+        let mut batches = Vec::new();
+        for _ in 0..oracle.len() {
+            let batch = recv_batch(&mut sub).await;
+            assert_eq!(batch.end_pos(), batch.records().last().unwrap().next_pos());
+            batches.push(batch);
+        }
+        assert_eq!(batches.last().unwrap().end_pos(), ring.write_pos());
+        batches
+    });
+    std::thread::spawn(move || {
+        let got: Vec<Records> = batches.iter().map(contents).collect();
+        assert_eq!(got.concat(), oracle);
+    })
+    .join()
+    .unwrap();
 }
