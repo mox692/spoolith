@@ -588,7 +588,8 @@ fdatasync が 1 回なので、1 と 2 のどちらが先に永続化される�
    - `head − prev_head` が、ヘッダに記録された R の `R·S` を超えていれば、ヘッダが壊れているとみなす。
    - 一致し、`CLEAN_SHUTDOWN` が無ければ、`[prev_head, head)` とヘッダを同じ内容のまま書き直して sync する（失敗したら open がエラーになる）。前回の process で sync が失敗していると、この範囲は page cache にだけ残っていて、Linux はそれを clean として扱うので、ディスクには二度と書かれない。読めるからといって durable とは限らないので、書き直して永続化してから信用する。書き直しが要るのは最後の flush の範囲だけ: flush が失敗しても `durable` と `seq` は進まないので、それより前の範囲は sync が成功している（§13）。
 3. `tail = min(header.tail, head)` とする（`tail_floor` にもこの値を使う）。
-4. `head` を含むセグメントの `[seg_start(head), head)` をメモリスロットに読み込み、`mem_valid_low = max(tail, seg_start(head))` とする。
+4. `head` の直前のバイトを含むセグメントの `[last_seg_start(head), head)` をメモリスロットに読み込み、`mem_valid_low = max(tail, last_seg_start(head))` とする。
+   - `head` がセグメント境界なら、直前のセグメント全体を読む。commit の後が padding だけかどうかを、shutdown で判定するため（§13）。
    - writer はこのセグメントの続きに追記するので、ここは必ず読む。O_DIRECT でブロックを書き直すときにも、メモリに中身が必要になる（§12.3）。
    - option `warm_segments = W`: 直前の W セグメント（`W ≤ M − 1`）も読み込み、その分 `mem_valid_low` を下げる。再起動直後の reader がすぐ hot に乗れる。
    - **256 GB 全体は読まない。** それより古いデータは cold read で必要になったときに読む。
@@ -1132,6 +1133,7 @@ crate 側の計測:
 - **シャットダウン**: `Ring::shutdown()` が呼ばれるか、すべての `Ring` handle が drop されたら、次の順に進める（入力 channel は user のものなので、channel の close を見て `shutdown` を呼ぶのは user 側）。`shutdown()` の future は 4 が終わったら resolve する。
   1. append を拒否し（`AppendError::Closed`）、残りの data を flush する。この間も cold read は続ける
   2. 生きている `CommitHandle` を持つ名前がすべて書き込み位置まで commit するか、その handle がすべて drop されるまで待つ。`Config::shutdown_timeout`（デフォルト 5 秒、0 なら待たない）を過ぎたら、その時点の commit で先に進む（再起動後に重複がありうる）。名前の無い reader は待たない
+     - commit の後に padding しか残っていなければ、書き込み位置まで commit したとみなす。append が次のセグメントへ移ってから stall すると、書き込み位置は padding の後ろへ進むが、consumer が commit できるのは最後のレコードの終端（padding の手前）まで。commit の位置にある終端マーカーをメモリから読んで判定する（M ≥ 2 なので、直前のセグメントは必ずメモリにある。復旧直後は §8.3 の手順 4 で読み込んである）
      - Reader ではなく handle の数で判定する。remote の購読では、Reader が全件を配り終えて消えた後に、consumer が最後の commit をするため
      - そのため、すべて読み終えた reader には、最終ヘッダを待たずに `Closed` を返す（remote なら購読が終わる）。`Durable` の reader には、残りの data がすべて durable になってから返す。最終ヘッダを待つと、`Closed` の後に最後の commit をする consumer と、その commit を待つ shutdown が、timeout まで待ち合う
   3. data がすべて durable になった後、ヘッダだけの flush で `CLEAN_SHUTDOWN` フラグを立てる。commit もこのヘッダに載せる。フラグを data と同じ flush で立てると、フラグ付きのヘッダだけが残りうる（§8.3）。次の起動後の最初の flush でフラグは消える

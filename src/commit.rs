@@ -232,7 +232,11 @@ impl Inner {
     /// wait any longer.
     pub(crate) fn commits_settled(&self) -> bool {
         let write = self.core.write_pos();
-        self.commits.borrow().iter().all(|s| s.settled(write))
+        // a stalled append may have moved `write` past padding, which is never committed
+        self.commits
+            .borrow()
+            .iter()
+            .all(|s| s.settled(write) || self.core.nothing_after(s.committed()))
     }
 
     /// Copies the commits into the next header. Returns whether any changed. A commit past the

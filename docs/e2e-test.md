@@ -532,7 +532,7 @@ e2e の harness は使わず、小さな再現テストを `src/tests/` に置�
   - 修正: `Inner::may_flush`（使っているのは `Reader::ready` だけ）が、`Closing` 中は `durable < write` のときだけ true を返すようにする。
   - テスト: `src/tests/shutdown.rs`。`Durable` の名前付き購読で、最後の commit を `recv()` が `None` を返した後に行う。長い `shutdown_timeout` でも待たずに終わり、その commit が永続化されることを確かめる。shutdown の開始時に、未 flush のデータがある場合とない場合の両方を試し、ある場合は全件届くことも確かめる。
   - `design.md` の §13 に、`Durable` の reader がいつ `Closed` になるかを書く。
-- [ ] T0c. 課題 3: 最後のレコードの後に padding しかなければ、shutdown で待たないようにする
+- [x] T0c. 課題 3: 最後のレコードの後に padding しかなければ、shutdown で待たないようにする
   - 修正（理由と比較した案は §1.2 の課題 3）:
     1. `RingCore` に、`pos` 以降にレコードがないかを返すメソッドを追加する。`pos ≥ write` なら true。そうでなければ、`pos ≥ mem_low`、8 B 境界、`seg_end(pos) == write` をすべて満たすときだけ `read_hot` で読み、`SegmentEnd` なら true を返す。`commit` には任意の値を渡せるので、**先に範囲を確かめて `read_hot` の assert に触れないようにする**。新しい `unsafe` は要らない。
     2. `Inner::commits_settled` を、`settled(write)` が false なら `committed()` を 1 のメソッドで調べるようにする。`CommitSlot::settled` は変えない。driver が `arm` した後に読むことも、その後で `refresh_commits` を呼ぶことも変わらず、commit は増える一方なので、§9.8 の 2 つの性質は保たれる。

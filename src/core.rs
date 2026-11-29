@@ -6,7 +6,7 @@ use std::io;
 use std::rc::{Rc, Weak};
 
 use crate::config::{ChecksumMode, Config};
-use crate::frame::{CorruptFrame, Frame, decode, frame_len, record_crc};
+use crate::frame::{CorruptFrame, FRAME_HDR, Frame, decode, frame_len, record_crc};
 use crate::header::{
     FLAG_CHECKSUM_PER_RECORD, FLAG_CLEAN_SHUTDOWN, Header, MAX_READERS, ReaderSlot,
 };
@@ -492,6 +492,17 @@ impl RingCore {
                 out: f(payload),
             },
         })
+    }
+
+    /// No record is left from `pos` (a record boundary) on: at most the padding of its segment is.
+    /// False if its segment is not in memory. Any `pos` is safe to pass.
+    pub fn nothing_after(&self, pos: u64) -> bool {
+        let write = self.write.get();
+        pos >= write
+            || pos >= self.mem_low.get()
+                && pos.is_multiple_of(FRAME_HDR)
+                && self.geo.seg_end(pos) == write
+                && matches!(self.read_hot(pos, |_| ()), Ok(HotRead::SegmentEnd { .. }))
     }
 
     /// Shares records from `pos` (`mem_low <= pos < end <= write`, a record boundary) that are in
