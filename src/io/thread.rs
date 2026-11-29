@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Mutex, mpsc};
 use std::thread::JoinHandle;
 
 use tokio::sync::oneshot;
@@ -14,6 +14,7 @@ use super::{
 };
 use crate::config::{ChecksumMode, Config, SyncMode};
 use crate::header::{FLAG_CHECKSUM_PER_RECORD, HEADER_SIZE, Header, new_instance_id, slot_offset};
+use crate::loom::sync::Arc;
 use crate::memory::RingMemory;
 use crate::pos::Geometry;
 

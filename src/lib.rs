@@ -7,6 +7,7 @@ mod core;
 mod frame;
 mod header;
 mod io;
+mod loom;
 mod memory;
 mod monitor;
 mod pos;

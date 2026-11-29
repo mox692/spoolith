@@ -15,8 +15,6 @@ use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -30,6 +28,7 @@ use crate::core::{self, HotRead, RecoveryInfo, RingCore};
 use crate::frame::{FRAME_HDR, frame_len};
 use crate::io::thread::{FileStorage, ReadThreads, ThreadBackend};
 use crate::io::{ColdReads, IoBackend, Storage};
+use crate::loom::sync::Arc;
 use crate::monitor::RingMonitor;
 use crate::remote::{ControlReceiver, RingHandle, Subscribe, control_channel, serve};
 #[cfg(feature = "metrics")]
@@ -162,8 +161,8 @@ pub(crate) struct Inner {
     flush_threshold: u64,
     max_flush_retries: u32,
     state: Cell<State>,
-    /// Why the ring failed.
-    failure: RefCell<Option<Arc<io::Error>>>,
+    /// Why the ring failed. std's `Arc`, because loom's does not implement `Error`.
+    failure: RefCell<Option<std::sync::Arc<io::Error>>>,
     /// Number of `Ring` handles. The ring closes when it drops to 0.
     handles: Cell<usize>,
     /// Nesting depth of `read_hot` closures. Appends are blocked while it is > 0.
@@ -502,8 +501,8 @@ impl RingDriver {
         loop {
             // everything below is evaluated afresh, so earlier kicks are accounted for
             inner.kicked.set(false);
-            // armed before the commits are read, so a commit made after that wakes us
-            commit_wake.armed.store(true, Ordering::Release);
+            // before the commits are read below, so that none is missed
+            commit_wake.arm();
             let state = inner.state.get();
             match state {
                 State::Failed => return Err(inner.failure()),
@@ -601,7 +600,7 @@ impl RingDriver {
             if let Some(t) = wake_at {
                 sleep.as_mut().reset(t);
             }
-            let mut committed = pin!(commit_wake.notify.notified());
+            let mut committed = pin!(commit_wake.notified());
             poll_fn(|cx| {
                 if inner.kicked.get() || committed.as_mut().poll(cx).is_ready() {
                     return Poll::Ready(());
@@ -713,7 +712,7 @@ impl Inner {
     }
 
     fn fail(&self, err: io::Error) {
-        self.failure.replace(Some(Arc::new(err)));
+        self.failure.replace(Some(std::sync::Arc::new(err)));
         self.state.set(State::Failed);
         self.refresh_blocked();
         drop(self.cold_reads.take());

@@ -4,8 +4,6 @@
 use std::cell::{Cell, RefCell};
 use std::io;
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use crate::config::{ChecksumMode, Config};
 use crate::frame::{CorruptFrame, Frame, decode, frame_len, record_crc};
@@ -13,6 +11,8 @@ use crate::header::{
     FLAG_CHECKSUM_PER_RECORD, FLAG_CLEAN_SHUTDOWN, Header, MAX_READERS, ReaderSlot,
 };
 use crate::io::{FlushJob, Storage};
+use crate::loom::sync::Arc;
+use crate::loom::sync::atomic::Ordering;
 use crate::memory::RingMemory;
 use crate::monitor::Mirror;
 use crate::pos::Geometry;
