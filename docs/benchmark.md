@@ -161,7 +161,8 @@ benches/
     main.rs  bench.rs
   scenarios/           # R / M / O / D / S（harness = false、throughput と同じ構成）
     main.rs  fixed_rate.rs  memory.rs  open.rs
-  instructions/        # §4.2 の instruction count（iai-callgrind 系）
+  instructions/        # §4.2 の instruction count（gungraun）。main.rs は OS の切り替えだけで、本体は bench.rs
+    main.rs  bench.rs
   common/              # 各ベンチから #[path = "../common/mod.rs"] で読み込む
     mod.rs             # Case trait、CLI、繰り返し、子プロセス起動、表 / JSON 出力
     cpu.rs             # スレッド別 CPU（procfs）
@@ -172,6 +173,7 @@ benches/
     ring.rs            # ベンチ共通の ring の設定と、LocalRuntime 上での起動
     env.rs             # マシン情報の収集
 scripts/bench/
+  gab_instructions.py  # instructions の JSON を github-action-benchmark の入力に変換（L1）
   run.sh               # 固定マシン用: 環境チェック → 実行 → JSON 生成
   compare.py           # 2 つの JSON の比較（A/B、前回比）
   nightly.sh           # 方式 B の定期実行の入口（§5.4）
@@ -268,19 +270,22 @@ cargo bench --bench scenarios -- \
 
 | 手法 | 消せるノイズ | 消せないもの | 用途 |
 |---|---|---|---|
-| **instruction count**（Valgrind / Callgrind。`iai-callgrind`、導入時に最新の名称と版を確認する） | CPU の違い、noisy neighbor のほぼ全部。ばらつきは 1 % 未満 | I/O、マルチスレッドの相互作用、キャッシュ・分岐予測の実際の効果 | **PR で gate にできる唯一の指標** |
+| **instruction count**（Valgrind / Callgrind。[gungraun](https://github.com/gungraun/gungraun)。`iai-callgrind` の後継） | CPU の違い、noisy neighbor のほぼ全部。ばらつきは 1 % 未満 | I/O、マルチスレッドの相互作用、キャッシュ・分岐予測の実際の効果 | **PR で gate にできる唯一の指標** |
 | **同一 job 内の A/B 比較**（base と head を同じ runner で交互に複数回走らせ、比を見る） | runner ごとの CPU の違い | noisy neighbor（交互実行と繰り返しで薄める）、ディスク | PR に参考値をコメントする |
 | **I/O を外す**（`sync=none` + tmpfs `/dev/shm`） | ディスクのばらつき | CPU の揺れ | A/B 比較と組み合わせる |
 | **CPU 時間で正規化**（`cpu_ns_per_append`） | scheduler の待ち時間 | CPU の世代差 | A/B の補助指標 |
 | **固定マシン**（自宅・社内のベアメタル、self-hosted runner） | ほぼすべて（チューニング込み、§6） | — | **時系列の正、I/O を含む全指標** |
 | 外部サービス（CodSpeed、Bencher のベアメタル runner など） | CPU の違い | サービスの仕様に依存 | 固定マシンが用意できない場合の代替 |
 
-instruction count の対象（`benches/instructions.rs`）:
+instruction count の対象（`benches/instructions`）。各ベンチは ring を `setup`（数えない）で作り、戻り値で返す（drop と I/O thread の join を数えないため）:
 
-- driver を動かさずに `Ring::try_append` を runway に収まる件数だけ呼ぶ（flush が起きないので決定的）。payload と `ChecksumMode` ごと。
-- `read_with` / `read_batch_with`（Step 4a）。
-- clean shutdown 済みのファイルに対する `Ring::open`（syscall の中身は数えられないが、recovery の user 空間の処理は数えられる）。
-- 公開 API で足りなければ、`#[doc(hidden)]` の `bench-internals` feature で `RingCore` と `SimStorage` を公開し、I/O 無しで flush の準備と完了、recovery の走査を測る。
+- **append**: driver を動かさずに `Ring::try_append` を 1000 回呼ぶ。runway に収まる件数なので flush が起きず、I/O thread がいつ動くかに左右されない。payload 16 / 64 / 256 / 1024 B × `ChecksumMode` None / PerRecord。
+- **read**: 1000 件を `Reader::read_with`（1 件ずつ）と `read_batch_with`（1 回で全部）で読む。payload 64 / 1024 B。
+- **recovery**: 4 MiB 書いたファイルに対する `Ring::open`。clean shutdown 後と crash 後（O と同じ作り方）。syscall の中身は数えられないが、recovery の user 空間の処理、メモリの prefault、thread の起動は数えられる。
+- 数えるのは全 thread の合計（gungraun の `total`）。同じ環境で 2 回走らせると同じ値になることを確認した。
+- 公開 API だけで測れているので、`bench-internals` feature は作らない。
+- 残る揺れ: glibc の `memcpy` などは CPU の機能（AVX2 など）を見て実装を選ぶ。Valgrind が見せる CPU の機能は runner の CPU にある程度依存するので、runner の CPU が変わると命令数が少し変わりうる。閾値（3 %）はこれを見て調整する（§7）。
+- Docker の中では、gungraun が ASLR を切るのに使う `setarch` が既定の seccomp で拒否される。手元の Docker で回すときは `--security-opt seccomp=unconfined` を付ける（GitHub-hosted runner は container ではないので不要）。
 
 ### 4.3 結論: 3 層に分ける
 
@@ -457,19 +462,16 @@ permissions:
   contents: read                  # 必要な job でだけ広げる
 
 jobs:
-  instructions:                   # L1
-    if: github.event_name != 'schedule'
+  instructions:                   # L1。実装は .github/workflows/bench.yml
     runs-on: ubuntu-latest
     permissions:
-      contents: write             # gh-pages への push（fork の PR では読み取り専用になる）
-      pull-requests: write        # comment-on-alert
+      contents: write             # gh-pages への push と commit へのコメント（fork の PR では読み取り専用になる）
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get install -y valgrind
-      - run: cargo install iai-callgrind-runner --locked   # 版はライブラリと合わせる
-      - run: cargo bench --bench instructions -- --save-summary=json
-      - run: python3 scripts/bench/compare.py --iai-to-gab target/iai > gab.json
+      # checkout、toolchain、valgrind の install、Cargo.lock と同じ版の gungraun-runner の install
+      - run: |
+          cargo bench --locked --bench instructions -- --output-format=json > instructions.jsonl
+          python3 scripts/bench/gab_instructions.py gab.json "$GITHUB_STEP_SUMMARY" < instructions.jsonl
+      # gh-pages ブランチがまだ無ければ、以下は飛ばして job の summary だけ出す
       - uses: benchmark-action/github-action-benchmark@v1
         with:
           tool: customSmallerIsBetter
@@ -479,7 +481,7 @@ jobs:
           auto-push: ${{ github.event_name == 'push' }}   # master だけ記録する
           alert-threshold: "103%"
           fail-on-alert: true
-          comment-on-alert: true
+          comment-on-alert: ${{ github.event_name == 'push' }}   # fork の PR では書き込めないため
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
   ab:                             # L2
@@ -561,7 +563,7 @@ L3 の数値を信頼できるものにするための条件。`scripts/bench/ru
 3. （P0）**fixed-rate シナリオ（R）と HDR histogram**: `benches/scenarios.rs`。ring thread の CPU 使用率とバッチレイテンシ。
 4. （P1）**`metrics` feature と `RingStats`**: crate に flush 統計を入れ、F を出す。write amplification（`/proc/self/io`）も。CI に `--features metrics` のビルドを足す。
 5. （P1 / P2）**memory（M）/ open（O）シナリオ**。
-6. （P1）**L1**: `benches/instructions.rs` と `bench.yml` の `instructions` job。orphan の gh-pages ブランチと Pages の設定、ruleset（§5.2）を用意する。
+6. （P1）**L1**: `benches/instructions` と `bench.yml` の `instructions` job。orphan の gh-pages ブランチと Pages の設定、ruleset（§5.2）を用意する。
 7. （P1）**L2**: `scripts/bench/ab.sh` と `ab` job。
 8. （P1）**L3**: 固定マシンの準備（§6）、マシン ID の登録、`run.sh` / `nightly.sh` / `publish.sh`、systemd timer（方式 B）。
 9. （P1）**可視化ページ**: gh-pages ブランチの `index.html` / `app.js`（§5.3）。マシンごとの線、基準比、変化点の表示。

@@ -1,0 +1,70 @@
+name: bench
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  # pushes to master record results on gh-pages one after another
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # L1: instruction counts under Valgrind. Unlike wall-clock time they barely depend on the
+  # runner, so a regression against the last master result fails the job.
+  instructions:
+    runs-on: ubuntu-latest
+    permissions:
+      # push the results to gh-pages and comment on the commit (read-only on fork PRs)
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y valgrind
+      # the runner must have the same version as the gungraun dev-dependency
+      - name: Install gungraun-runner
+        run: |
+          version=$(grep -A1 '^name = "gungraun"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
+          if ! gungraun-runner --version 2>/dev/null | grep -qF "$version"; then
+            cargo install gungraun-runner --version "$version" --locked
+          fi
+      - name: Run
+        run: |
+          cargo bench --locked --bench instructions -- --output-format=json > instructions.jsonl
+          python3 scripts/bench/gab_instructions.py gab.json "$GITHUB_STEP_SUMMARY" < instructions.jsonl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: instructions
+          path: instructions.jsonl
+      # comparing and recording needs the gh-pages branch; until it exists, only the summary
+      - name: Check gh-pages
+        id: pages
+        run: |
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::no gh-pages branch yet: results are not compared or recorded"
+          fi
+      - if: steps.pages.outputs.exists == 'true'
+        uses: benchmark-action/github-action-benchmark@v1
+        with:
+          name: instructions
+          tool: customSmallerIsBetter
+          output-file-path: gab.json
+          gh-pages-branch: gh-pages
+          benchmark-data-dir-path: instructions
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          # only master is recorded; pull requests are compared against it
+          auto-push: ${{ github.event_name == 'push' }}
+          alert-threshold: "103%"
+          fail-on-alert: true
+          comment-on-alert: ${{ github.event_name == 'push' }}
