@@ -41,10 +41,13 @@ pub struct Config {
     /// used for reading from disk to about this many segments, the one each reader is at, and
     /// those kept by `SharedSlice`s.
     pub cold_max_inflight: u32,
-    /// A lossy reader does not read the segments this close to `tail` from disk: the writer
-    /// would likely overtake them before the read completes, and the reader would read
-    /// nothing but keep re-reading. It lags (skips ahead) instead. Should be above
-    /// `cold_readahead`.
+    /// A lossy reader does not read from disk the segments that `tail` passes once the writer
+    /// has moved on by this many segments: the writer would likely overtake them before the read
+    /// completes, and the reader would read nothing but keep re-reading. It lags (skips ahead)
+    /// instead. Should be above `cold_readahead`.
+    ///
+    /// Once the writer has lapped the disk, these are the first segments after `tail`. Well
+    /// before that, there are none.
     pub cold_guard_segments: u32,
     /// How long `shutdown` waits for the live named readers to commit every record before it
     /// writes the final header. Their commits are persisted with it, so that they do not read

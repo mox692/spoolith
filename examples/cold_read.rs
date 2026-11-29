@@ -6,7 +6,9 @@
 //!   |-- guard --|------ cold (disk) ---------|-- hot (memory) --|
 //! ```
 //!
-//! 1. Write more than the memory holds, then read everything after the guard.
+//! The guard is only there once the writer is about to lap the disk.
+//!
+//! 1. Write more than the memory holds, then read everything.
 //! 2. Write more than the disk holds without reading. The reader lags: it skips the overwritten
 //!    records and some more (`LagPolicy`), and catches up from there.
 //!
@@ -36,8 +38,8 @@ fn config(path: PathBuf) -> Config {
     cfg.cold_readahead = 4;
     // bounds that memory for all readers together, to about 512 KiB here
     cfg.cold_max_inflight = 8;
-    // a lossy reader does not start reading this close to tail, where the writer would likely
-    // overwrite the segments first. More than `cold_readahead`
+    // a lossy reader does not start reading the segments that the writer would likely overwrite
+    // first: those that tail passes within this many segments. More than `cold_readahead`
     cfg.cold_guard_segments = 5;
     cfg
 }
@@ -56,7 +58,7 @@ fn main() -> io::Result<()> {
         let mut reader = ring.reader(ReaderOptions {
             // a blocking reader reads from disk too, but makes the writer wait instead of lagging
             kind: ReaderKind::Lossy,
-            // after the guard, so the first 5 segments are not read
+            // from 0: the writer is not close to overwriting anything yet
             start: StartAt::Oldest,
             // after a lag, keep as many old records as possible, but stay 32 segments (2 MiB)
             // ahead of tail, so that a running writer does not overtake the reader at once

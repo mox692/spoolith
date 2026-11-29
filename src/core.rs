@@ -589,6 +589,18 @@ impl RingCore {
         self.tail.get()
     }
 
+    /// The start of the segment the writer is in. With `write` on a segment boundary, that is
+    /// the previous segment until the writer moves on.
+    pub fn writer_seg(&self) -> u64 {
+        self.seg_end.get().saturating_sub(self.geo.seg_size())
+    }
+
+    /// `tail` once the writer has moved on by `segments`.
+    pub fn tail_after(&self, segments: u64) -> u64 {
+        let seg_start = self.writer_seg() + segments * self.geo.seg_size();
+        self.geo.tail(self.tail_floor, seg_start)
+    }
+
     pub fn mem_low(&self) -> u64 {
         self.mem_low.get()
     }
