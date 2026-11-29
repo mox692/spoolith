@@ -3,14 +3,12 @@
 
 use std::cell::Cell;
 use std::io;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-
-use tokio::sync::Notify;
 
 use crate::config::invalid;
 use crate::core::RingCore;
 use crate::header::{READER_NAME_LEN, ReaderSlot};
+use crate::loom::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use crate::loom::sync::{Arc, Notify};
 use crate::monitor::{Mirror, ReaderMirror};
 use crate::ring::Inner;
 
@@ -18,10 +16,31 @@ use crate::ring::Inner;
 /// may commit, hence the atomics.
 #[derive(Default)]
 pub(crate) struct CommitWake {
-    pub notify: Notify,
+    notify: Notify,
     /// The driver is (about to be) waiting and wants to hear about a commit. Lets commits skip
     /// the notify, which takes a lock, until the driver waits again.
-    pub armed: AtomicBool,
+    armed: AtomicBool,
+}
+
+impl CommitWake {
+    /// The driver calls this before it reads the slots and then waits on `notified`.
+    pub(crate) fn arm(&self) {
+        // A swap, not a store: a committer that finds this unarmed does not notify, so the
+        // driver must see its change. Reading the value the committer's swap left guarantees
+        // that; a store would let the driver's later loads return old values.
+        self.armed.swap(true, Ordering::AcqRel);
+    }
+
+    pub(crate) fn notified(&self) -> impl Future<Output = ()> {
+        self.notify.notified()
+    }
+
+    /// Call after changing a slot.
+    fn wake_driver(&self) {
+        if self.armed.swap(false, Ordering::AcqRel) {
+            self.notify.notify_one();
+        }
+    }
 }
 
 pub(crate) struct CommitSlot {
@@ -33,6 +52,26 @@ pub(crate) struct CommitSlot {
     pos: Arc<AtomicU64>,
     /// A live `Reader` uses this name.
     active: Cell<bool>,
+}
+
+impl CommitSlot {
+    pub(crate) fn new(committed: u64) -> Self {
+        CommitSlot {
+            committed: Arc::new(AtomicU64::new(committed)),
+            handles: Arc::new(AtomicUsize::new(0)),
+            pos: Arc::new(AtomicU64::new(committed)),
+            active: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn committed(&self) -> u64 {
+        self.committed.load(Ordering::Acquire)
+    }
+
+    /// No `CommitHandle` is alive, or everything before `write` is committed.
+    pub(crate) fn settled(&self, write: u64) -> bool {
+        self.handles.load(Ordering::Acquire) == 0 || self.committed() >= write
+    }
 }
 
 /// A commit slot claimed by a live reader.
@@ -54,18 +93,12 @@ pub struct CommitHandle {
 }
 
 impl CommitHandle {
-    fn new(slot: &CommitSlot, wake: &Arc<CommitWake>) -> Self {
+    pub(crate) fn new(slot: &CommitSlot, wake: &Arc<CommitWake>) -> Self {
         slot.handles.fetch_add(1, Ordering::Relaxed);
         CommitHandle {
             committed: slot.committed.clone(),
             handles: slot.handles.clone(),
             wake: wake.clone(),
-        }
-    }
-
-    fn wake_driver(&self) {
-        if self.wake.armed.swap(false, Ordering::AcqRel) {
-            self.wake.notify.notify_one();
         }
     }
 }
@@ -85,7 +118,7 @@ impl Drop for CommitHandle {
     fn drop(&mut self) {
         // decremented first, so that the woken driver sees it
         if self.handles.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.wake_driver();
+            self.wake.wake_driver();
         }
     }
 }
@@ -95,7 +128,7 @@ impl CommitHandle {
     /// moves backwards. Persisted by the next flush, at most `flush_interval` later.
     pub fn commit(&self, pos: u64) {
         if self.committed.fetch_max(pos, Ordering::Release) < pos {
-            self.wake_driver();
+            self.wake.wake_driver();
         }
     }
 
@@ -131,19 +164,13 @@ fn decode_name(name: &[u8; READER_NAME_LEN]) -> String {
 
 /// A slot whose reader has not been created yet in this run: its position is the commit.
 fn new_slot(mirror: &Mirror, slot: &ReaderSlot) -> CommitSlot {
-    let committed = Arc::new(AtomicU64::new(slot.committed));
-    let pos = Arc::new(AtomicU64::new(slot.committed));
+    let commit = CommitSlot::new(slot.committed);
     mirror.readers.lock().unwrap().push(ReaderMirror {
         name: decode_name(&slot.name),
-        pos: pos.clone(),
-        committed: committed.clone(),
+        pos: commit.pos.clone(),
+        committed: commit.committed.clone(),
     });
-    CommitSlot {
-        committed,
-        handles: Arc::default(),
-        pos,
-        active: Cell::new(false),
-    }
+    commit
 }
 
 /// The slots restored from the header.
@@ -158,11 +185,7 @@ impl Inner {
     /// The committed position of `name` if it has a slot.
     pub(crate) fn committed(&self, name: &[u8; READER_NAME_LEN]) -> Option<u64> {
         let index = self.slot_index(name)?;
-        Some(
-            self.commits.borrow()[index]
-                .committed
-                .load(Ordering::Acquire),
-        )
+        Some(self.commits.borrow()[index].committed())
     }
 
     /// Claims the slot of `name` for a new reader at `pos`, creating the slot if needed.
@@ -209,9 +232,7 @@ impl Inner {
     /// wait any longer.
     pub(crate) fn commits_settled(&self) -> bool {
         let write = self.core.write_pos();
-        self.commits.borrow().iter().all(|s| {
-            s.handles.load(Ordering::Acquire) == 0 || s.committed.load(Ordering::Acquire) >= write
-        })
+        self.commits.borrow().iter().all(|s| s.settled(write))
     }
 
     /// Copies the commits into the next header. Returns whether any changed. A commit past the
@@ -220,7 +241,7 @@ impl Inner {
         let write = self.core.write_pos();
         let mut changed = false;
         for (i, slot) in self.commits.borrow().iter().enumerate() {
-            let committed = slot.committed.load(Ordering::Acquire).min(write);
+            let committed = slot.committed().min(write);
             changed |= self.core.set_committed(i, committed);
         }
         changed

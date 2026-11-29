@@ -4,8 +4,8 @@
 //! are for observation only: a value may lag behind, and nothing read here makes the ring memory
 //! safe to access.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use crate::loom::sync::atomic::{AtomicU64, Ordering};
+use crate::loom::sync::{Arc, Mutex};
 
 #[derive(Default)]
 pub(crate) struct Mirror {

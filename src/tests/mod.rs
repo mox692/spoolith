@@ -8,6 +8,8 @@ mod core_basic;
 mod crash_sim;
 mod file_backend;
 mod lag_policy;
+#[cfg(loom)]
+mod loom_commit;
 mod monitor;
 mod reader;
 mod remote;

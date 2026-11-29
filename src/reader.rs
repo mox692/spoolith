@@ -8,12 +8,12 @@ use std::fmt;
 use std::future::poll_fn;
 use std::io;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 
 use crate::cold::{ColdCursor, ColdRead};
 use crate::commit::{Claim, CommitHandle, encode_name};
 use crate::config::invalid;
 use crate::frame::FRAME_HDR;
+use crate::loom::sync::atomic::Ordering;
 use crate::ring::{Inner, ReadError, ReadGuard, Record, Ring, Wait};
 
 /// How far a reader can read.
