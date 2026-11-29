@@ -106,7 +106,8 @@ pub(crate) struct RingCore {
     next_seq: Cell<u64>,
     /// The header must be written even if there is no data.
     header_dirty: Cell<bool>,
-    /// If we restart with a larger R, perform one header-only flush before writing data (section 5.2).
+    /// Perform one header-only flush before writing data: after a restart with a larger R, or
+    /// after recovery dropped the last flush.
     header_only_first: Cell<bool>,
     readers: RefCell<Vec<ReaderSlot>>,
     flush_failures: Cell<u32>,
@@ -184,7 +185,13 @@ impl RingCore {
             disk_tail: Cell::new(tail_floor),
             next_seq: Cell::new(header.seq + 1),
             header_dirty: Cell::new(false),
-            header_only_first: Cell::new(u64::from(header.runway_segments) < geo.runway_segs()),
+            // After dropping the last flush, its header is still the newest on disk. New data in
+            // its range could, torn by a crash, put back exactly its old content: the header would
+            // then pass its range_crc and bring back records that were dropped. So a newer header
+            // goes to disk before any data does.
+            header_only_first: Cell::new(
+                u64::from(header.runway_segments) < geo.runway_segs() || lost_bytes > 0,
+            ),
             readers: RefCell::new(readers),
             flush_failures: Cell::new(0),
             appends_blocked: Cell::new(false),
