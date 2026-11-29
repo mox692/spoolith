@@ -175,7 +175,9 @@ benches/
 scripts/bench/
   gab_instructions.py  # instructions の JSON を github-action-benchmark の入力に変換（L1）
   run.sh               # 固定マシン用: 環境チェック → 実行 → JSON 生成
-  compare.py           # 2 つの JSON の比較（A/B、前回比）
+  ab.sh                # L2: base と head を build し、同じマシンで交互に走らせる
+  ab_compare.py        # L2: ab.sh の結果を比べて Markdown の報告にする
+  compare.py           # L3: 同じマシンの過去の run との比較（前回比、移動中央値）
   nightly.sh           # 方式 B の定期実行の入口（§5.4）
   publish.sh           # 結果を gh-pages ブランチへ push（§5.4）
   fingerprint.sh       # マシンのハードウェア fingerprint（§5.2）
@@ -193,7 +195,6 @@ cargo bench --bench scenarios -- \
 
 - `--filter`: ケース名の glob（ケース名は `scenario/source/payload/sync/crc/...` の形で一意にする）。
 - `--child <case>`: 内部用。親が自分自身をこの引数で起動し、1 ケースだけ実行して JSON を stdout に返す。
-- `--quick`: CI 用。秒数と繰り返しを減らす。
 
 ### 3.3 出力形式
 
@@ -292,7 +293,7 @@ instruction count の対象（`benches/instructions`）。各ベンチは ring �
 | 層 | どこで | トリガ | 内容 | 判定 |
 |---|---|---|---|---|
 | **L1** | GitHub-hosted（ubuntu） | PR / push to master | instruction count（§4.2） | base 比 +3 % 超で fail（閾値は運用しながら調整） |
-| **L2** | GitHub-hosted（ubuntu） | PR（`bench` label が付いたとき）/ 手動 | T を `sync=none`、tmpfs、`--quick` で base と head を交互に 5 回ずつ。比と cpu_ns_per_append を PR にコメント | 判定しない（参考値） |
+| **L2** | GitHub-hosted（ubuntu） | PR（`bench` label が付いているとき） | T の `sync=none` のケースを tmpfs（`/dev/shm`）で、base と head を ABBA の順に交互に 5 回ずつ（1 ケース 1 秒）。appends/s と ring cpu ns/append の比を PR にコメント | 判定しない（参考値） |
 | **L3** | 固定マシン | 毎日（master に新しい commit があるとき）/ 手動 | T / R / F / M / O / D を本番相当の設定と実ディスクで。週 1 回 S | 前回比・移動中央値比で警告（fail にはしない）、gh-pages ブランチに記録（§5.2） |
 
 L1 と L2 は「この PR で遅くなったか」を見る。L3 は「傾向」と「I/O を含めた実際の性能」を見る。**時系列のグラフに載せるのは L3 と L1（命令数）だけ**にする。L2 は runner が毎回違うので時系列にしない。
@@ -484,7 +485,8 @@ jobs:
           comment-on-alert: ${{ github.event_name == 'push' }}   # fork の PR では書き込めないため
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-  ab:                             # L2
+  ab:                             # L2。実装は .github/workflows/bench.yml
+    # `bench` label が付いた PR だけ。label を付けた時点（`labeled`）でも走る
     if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'bench')
     runs-on: ubuntu-latest
     permissions:
@@ -492,12 +494,13 @@ jobs:
       pull-requests: write        # 結果のコメント
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
+        with: { fetch-depth: 0 }  # base の commit を git archive で取り出すため
       - uses: dtolnay/rust-toolchain@stable
-      - run: scripts/bench/ab.sh "origin/${{ github.base_ref }}" HEAD --dir /dev/shm --quick --rounds 5
-      - run: python3 scripts/bench/compare.py --ab target/bench/ab > comment.md
-      - run: gh pr comment ${{ github.event.number }} --body-file comment.md --edit-last || gh pr comment ${{ github.event.number }} --body-file comment.md
-        env: { GH_TOKEN: "${{ github.token }}" }
+      # base は PR の base commit、head は checkout した merge commit（作業ツリー）
+      - run: scripts/bench/ab.sh "${{ github.event.pull_request.base.sha }}" --rounds 5 --seconds 1 --dir /dev/shm --out ab
+      - run: python3 scripts/bench/ab_compare.py ab > ab.md && cat ab.md >> "$GITHUB_STEP_SUMMARY"
+      # PR ごとにコメントを 1 つだけ持ち、毎回それを書き換える（`<!-- spoolith-ab -->` で探す）。
+      # fork の PR では書けないので continue-on-error にし、job summary で同じ内容を見られるようにする
 
   full:                           # L3
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -547,7 +550,8 @@ L3 の数値を信頼できるものにするための条件。`scripts/bench/ru
 ## 7. 回帰の判定
 
 - **L1（命令数）**: base 比 +3 % で fail。命令数はほぼ決定的なので、閾値を超えたら原因を説明できるはず。意図した変化なら PR 説明に書いて、閾値を一時的に外す（label `bench-accept`）。
-- **L2（A/B）**: 判定しない。base / head の median の比と、round ごとの値をコメントする。比が 0.95〜1.05 の間なら「差なし」と表示する。
+- **L2（A/B）**: 判定しない。base / head の median の比と、round ごとの値をコメントする。比が 0.95〜1.05 の間なら「差なし」と表示する。同じコードどうしを Docker で 0.3 秒 × 4 回比べても、appends/s の比が 0.94〜1.11 まで振れた（CPU ns/append は ±5 % 以内に収まった）。appends/s だけが外れたときは、まずノイズを疑う。
+- **L2 を使えるのは、base が共通のハーネス（`--out` で JSON を書く）を持っている PR だけ**。それより古い base では `ab.sh` がエラーで止まる。
 - **L3（固定マシン）**: publish の前に `compare.py` が、**同じマシンの**直近 10 回の median ± 3·MAD から外れた指標と、前回比 ±10 % を超えた指標を `runs.json` の `alerts` に書く。可視化ページで強調表示し、fail にはしない。比較は常に同じマシン ID の中だけで行う（マシン間の比較は §5.3 の基準比で目で見る）。
 
 ---

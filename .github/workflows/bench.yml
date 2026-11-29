@@ -2,6 +2,8 @@ name: bench
 
 on:
   pull_request:
+    # `labeled` starts the A/B job when the `bench` label is added
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [master]
   workflow_dispatch:
@@ -13,7 +15,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: bench-${{ github.ref }}
+  # a label being added must not cancel the run for the latest commit
+  group: bench-${{ github.ref }}-${{ github.event.action == 'labeled' && 'label' || 'code' }}
   # pushes to master record results on gh-pages one after another
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -21,6 +24,8 @@ jobs:
   # L1: instruction counts under Valgrind. Unlike wall-clock time they barely depend on the
   # runner, so a regression against the last master result fails the job.
   instructions:
+    # adding a label does not change the code
+    if: github.event.action != 'labeled'
     runs-on: ubuntu-latest
     permissions:
       # push the results to gh-pages and comment on the commit (read-only on fork PRs)
@@ -68,3 +73,48 @@ jobs:
           alert-threshold: "103%"
           fail-on-alert: true
           comment-on-alert: ${{ github.event_name == 'push' }}
+
+  # L2: the throughput bench of the base and of the PR, alternated on the same runner. Wall-clock
+  # numbers on a shared runner are noisy, so this only reports; it never fails the PR. Runs when
+  # the PR has the `bench` label.
+  ab:
+    if: >-
+      github.event_name == 'pull_request'
+      && contains(github.event.pull_request.labels.*.name, 'bench')
+      && (github.event.action != 'labeled' || github.event.label.name == 'bench')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # the base commit is built from the history
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run
+        run: scripts/bench/ab.sh "${{ github.event.pull_request.base.sha }}" --rounds 5 --seconds 1 --dir /dev/shm --out ab
+      - name: Report
+        run: |
+          python3 scripts/bench/ab_compare.py ab > ab.md
+          cat ab.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ab
+          path: ab
+      # one comment per PR, updated on every run; fork PRs get a read-only token, but the job
+      # summary has the same report
+      - name: Comment
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
+            --jq '.[] | select(.body | startswith("<!-- spoolith-ab -->")) | .id' | tail -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@ab.md >/dev/null
+          else
+            gh pr comment "$PR" --body-file ab.md
+          fi
