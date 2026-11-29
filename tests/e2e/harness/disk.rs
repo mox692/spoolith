@@ -80,6 +80,8 @@ pub fn verify_disk(ctx: &Scenario, cfg: &Config, written: &Written) -> Result<Ve
 mod tests {
     use std::fs;
 
+    use spoolith::ChecksumMode;
+
     use super::super::record::{Lengths, Records};
     use super::super::ring::{Stop, write};
     use super::super::{SMALL, watchdog};
@@ -120,26 +122,36 @@ mod tests {
         });
     }
 
-    /// Flips a bit of a record in the file
+    /// Flips a bit of a record in the file. Without checksums, only the contents of the record
+    /// show it. With them, the ring itself refuses the record
     #[test]
     fn notices_a_changed_file() {
         watchdog::run(|ctx| {
-            let cfg = SMALL.config(&ctx.path("ring"));
-            let mut written = written(ctx.seed);
-            write(ctx, &cfg, &mut written, Stop::Bytes(SMALL.disk_bytes() / 2));
-            verify_disk(ctx, &cfg, &written).unwrap();
+            for checksum in [ChecksumMode::None, ChecksumMode::PerRecord] {
+                let mut cfg = SMALL.config(&ctx.path(&format!("{checksum:?}")));
+                cfg.checksum = checksum;
+                let mut written = written(ctx.seed);
+                write(ctx, &cfg, &mut written, Stop::Bytes(SMALL.disk_bytes() / 2));
+                verify_disk(ctx, &cfg, &written).unwrap();
 
-            let id = written.next_id / 2;
-            let payload = written.records.payload(id);
-            let mut file = fs::read(&cfg.path).unwrap();
-            let at = file
-                .windows(payload.len())
-                .position(|w| w == payload)
-                .unwrap();
-            file[at + payload.len() - 1] ^= 1;
-            fs::write(&cfg.path, file).unwrap();
-            let err = verify_disk(ctx, &cfg, &written).unwrap_err();
-            assert!(err.contains(&format!("record {id} is corrupt")), "{err}");
+                let id = written.next_id / 2;
+                let payload = written.records.payload(id);
+                let mut file = fs::read(&cfg.path).unwrap();
+                let at = file
+                    .windows(payload.len())
+                    .position(|w| w == payload)
+                    .unwrap();
+                file[at + payload.len() - 1] ^= 1;
+                fs::write(&cfg.path, file).unwrap();
+                let err = verify_disk(ctx, &cfg, &written).unwrap_err();
+                let by_checker = err.contains(&format!("record {id} is corrupt"));
+                let by_ring = err.starts_with("corrupt record at ");
+                let expected = match checksum {
+                    ChecksumMode::None => (true, false),
+                    ChecksumMode::PerRecord => (false, true),
+                };
+                assert_eq!((by_checker, by_ring), expected, "{err}");
+            }
         });
     }
 

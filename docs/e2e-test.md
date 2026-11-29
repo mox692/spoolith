@@ -511,7 +511,7 @@ CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECK
 | 優先度 | Step | 内容 | 依存 | 状態 |
 |---|---|---|---|---|
 | P0 | T0 | crate の修正（課題 1〜4）。e2e テストではないが、最初に直す | なし | 完了 |
-| P0 | T1 | テストの土台、Checker、A（reader なし）、PR の CI | T0 | 進行中 |
+| P0 | T1 | テストの土台、Checker、A（reader なし）、PR の CI | T0 | 完了 |
 | P0 | T2 | B（Blocking の uploader） | T1 | 未着手 |
 | P0 | T3 | D1 / D2（再起動） | T2。T3d は課題 1 の (b) の方針にも依存 | 未着手 |
 | P1 | T4 | C（overwrite）、cold read の統計 | T2（consumer の thread を使う） | 未着手 |
@@ -565,7 +565,7 @@ e2e の harness は使わず、小さな再現テストを `src/tests/` に置�
 - [x] T1b. producer、ring thread、`verify_disk`、進捗の監視、seed と config の表示、失敗時の ring ファイルの保存（§2.4、§2.6）
 - [x] T1c. A1 と A2。A1 は 5 つの構成すべて、A2 は `small` / `odd` / `medium` で行う。周回数の検査も入れる（§3 A）
 - [x] T1d. PR の CI に `cargo test --test e2e` を追加する（Miri からの除外は、ファイルを追加した時点で必要なので T1a で入れた）。A を入れた時点の実行時間を Linux / macOS で測り、1 回の量を決める（§6）
-- [ ] T1e. flush の設定、`SyncMode::Data`、`PerRecord` を変えた A（§4.2）
+- [x] T1e. flush の設定（`small` と `odd` で 12 通り）、`SyncMode::Data`（`medium` と `large`）、`PerRecord`（`small` と `medium`）を変えた A2（§4.2）
 
 #### T2 の内訳（P0）: B
 
