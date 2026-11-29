@@ -46,12 +46,37 @@ pub(crate) fn small_config(m: u32, d: u32, r: u32) -> Config {
     cfg
 }
 
-/// A payload whose contents differ per record
+/// A payload whose contents differ per record: the `i`-th 8 bytes are the bytes of a seed, each
+/// plus `i`.
+///
+/// Built 8 bytes at a time, because building it byte by byte took a large part of the Miri run
 pub(crate) fn payload(id: u64, len: usize) -> Vec<u8> {
-    let seed = id.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes();
-    (0..len)
-        .map(|i| seed[i % 8].wrapping_add((i / 8) as u8))
-        .collect()
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    let seed = id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut out = Vec::with_capacity(len.next_multiple_of(8));
+    for i in 0..len.div_ceil(8) {
+        let add = u64::from_le_bytes([i as u8; 8]);
+        // adds each byte separately: the high bits are left out of the sum, so that no carry
+        // reaches the next byte
+        let sum = ((seed & !HIGH_BITS) + (add & !HIGH_BITS)) ^ ((seed ^ add) & HIGH_BITS);
+        out.extend_from_slice(&sum.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+#[test]
+fn payload_matches_its_definition() {
+    for id in [0, 1, 2, 12345, u64::MAX] {
+        let seed = id.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes();
+        // past 256 * 8 bytes, where the added value wraps
+        for len in [0, 1, 7, 8, 9, 2100] {
+            let expected: Vec<u8> = (0..len)
+                .map(|i| seed[i % 8].wrapping_add((i / 8) as u8))
+                .collect();
+            assert_eq!(payload(id, len), expected, "id={id} len={len}");
+        }
+    }
 }
 
 /// Enumerates the records in `[from, to)` on disk. Panics if a frame is corrupt
