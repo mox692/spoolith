@@ -75,6 +75,10 @@ pub enum StartAt {
     Latest,
     /// The committed position of the named reader, which survives restarts (at-least-once
     /// delivery). `Oldest` if the name has never been used.
+    ///
+    /// `Ring::tail` can pass this position: even a blocking reader holds the writer back only by
+    /// what it has read, not by what it has committed. Records may then be lost: a lossy reader
+    /// gets `Lagged`, and a blocking one fails to be created (see `Ring::reader`).
     Committed,
 }
 
@@ -112,8 +116,10 @@ impl Ring {
     /// Creates a reader. Fails with `InvalidInput` if the name is invalid, already used by a
     /// live reader, or there are too many names, or `StartAt::Committed` is used without a name.
     ///
-    /// A blocking reader whose committed position is older than `tail` fails with `NotFound`:
-    /// those records are gone, and it cannot lose any.
+    /// A blocking reader whose committed position is older than `tail` fails with `NotFound`,
+    /// because records after that position may be lost. It keeps failing, also after a restart.
+    /// To accept the loss and read what is left, use `StartAt::Oldest` with the same name;
+    /// `StartAt::Committed` works again once that reader has committed.
     pub fn reader(&self, opts: ReaderOptions) -> io::Result<Reader> {
         new_reader(&self.inner, opts)
     }

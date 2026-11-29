@@ -593,7 +593,7 @@ fdatasync が 1 回なので、1 と 2 のどちらが先に永続化される�
    - option `warm_segments = W`: 直前の W セグメント（`W ≤ M − 1`）も読み込み、その分 `mem_valid_low` を下げる。再起動直後の reader がすぐ hot に乗れる。
    - **256 GB 全体は読まない。** それより古いデータは cold read で必要になったときに読む。
 5. `write = durable = head`、`next_seq = 採用したヘッダの seq + 1` とする。
-6. reader の committed を `[tail, head]` に clamp して復元する。
+6. reader の committed を `min(committed, head)` で復元する（`head` が `prev_head` に戻ると、committed の方が先になりうる）。`tail` より古くても引き上げない。引き上げると、未 commit のレコードが上書きされていても `NotFound` / `Lagged` にならず、欠損に気づけない（§9.8）。
 
 復旧時間はおよそ `(max_flush_bytes + (W + 1)·S) / 読み込み帯域 + 最後の flush の書き直し（max_flush_bytes の write と sync 1 回）` で、ディスク容量 D·S に依存しない。
 
@@ -821,6 +821,9 @@ while let Some(ev) = sub.recv().await {
 - `CommitHandle::commit(pos)` は、名前ごとの `AtomicU64` に `fetch_max(pos, Release)` を行い、値が進んだら driver に通知する。どの thread からでも呼べる。
 - commit の値は flush 時のヘッダ snapshot に含まれる。データが無くても、commit が変われば header-only flush を行う。
 - 復旧後は `StartAt::Committed` で committed から再開する（at-least-once）。committed がメモリ window より古ければ、cold read から始まる。tail より古ければ、Lossy は `Lagged` になり、Blocking は作成に失敗する（`NotFound`）。
+  - Blocking reader でも起こる。tail を止めるのは reader の読み取り位置で、commit ではないため。
+  - 失われたレコードがなくても `NotFound` になることがある（commit の後が padding だけで、tail がその直後にある場合）。上書きされたセグメントは読めないので、区別できない。
+  - `NotFound` は再起動しても続く。残りを読むには、同じ名前のまま `StartAt::Oldest` で作り直す。その reader が commit すれば、次からは `StartAt::Committed` で再開できる。
 - reader 名とスロットの対応はヘッダに保存する（最大 `MAX_READERS` 個）。
 - 「Blocking reader が commit 位置まで tail を止める」option（再起動後の replay を保証する）は必要になったら追加する。
 
