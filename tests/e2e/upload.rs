@@ -66,14 +66,14 @@ fn upload(
     (stats, uploads)
 }
 
-fn config(ctx: &Scenario, shape: Shape) -> Config {
+pub fn config(ctx: &Scenario, shape: Shape) -> Config {
     let mut cfg = shape.config(&ctx.path("ring"));
     // the uploader can have about a lap left to upload when the ring shuts down
     cfg.shutdown_timeout = Duration::from_secs(60);
     cfg
 }
 
-fn each_length(shape: Shape) -> [Lengths; 2] {
+pub fn each_length(shape: Shape) -> [Lengths; 2] {
     let max_payload = shape.max_payload();
     [
         Lengths::Uniform { min: 16, max: 1000 },
@@ -157,7 +157,7 @@ fn slow_uploader(shape: Shape, bytes: u64, uploader: Uploader) {
     });
 }
 
-fn slow(max_bytes: usize, delay: Delay) -> Uploader {
+pub fn slow(max_bytes: usize, delay: Delay) -> Uploader {
     Uploader {
         visibility: Visibility::Durable,
         max_bytes,

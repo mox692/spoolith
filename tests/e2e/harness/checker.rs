@@ -38,7 +38,10 @@ impl SegmentIndex {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
+    /// Without those received again.
     pub received: u64,
+    /// Records received again after a restart.
+    pub repeated: u64,
     /// Records skipped after `Lagged`.
     pub missing: u64,
     /// `Lagged` errors or events.
@@ -57,6 +60,8 @@ pub struct Checker {
     end: u64,
     /// Skipped since the last record. Some after `Lagged`, even if it skipped no record.
     skipped: Option<u64>,
+    /// The commits: where a record ended, and the id after it. Starts with `first`.
+    commits: Vec<(u64, u64)>,
     index: SegmentIndex,
     summary: Summary,
     buf: Vec<u8>,
@@ -77,10 +82,34 @@ impl Checker {
             next_id: first.1,
             end: first.0,
             skipped: None,
+            commits: vec![first],
             index: SegmentIndex::new(seg_size),
             summary: Summary::default(),
             buf: Vec::new(),
         }
+    }
+
+    /// Everything so far is about to be committed. Returns the position to commit.
+    pub fn commit(&mut self) -> u64 {
+        self.commits.push((self.end, self.next_id));
+        self.end
+    }
+
+    /// Call when the ring was opened again, with the commit it has restored. It must be one that
+    /// was made. The records after it must all come again, and the reader must not lose any.
+    /// Returns how many of them had been received.
+    pub fn restart(&mut self, committed: u64) -> Result<u64, String> {
+        assert!(self.policy.is_none(), "only for blocking readers");
+        let Some(&(end, next_id)) = self.commits.iter().rev().find(|c| c.0 == committed) else {
+            return Err(format!("{committed} was restored, but never committed"));
+        };
+        let repeated = self.next_id - next_id;
+        self.summary.received -= repeated;
+        self.summary.repeated += repeated;
+        (self.end, self.next_id) = (end, next_id);
+        self.commits.retain(|c| c.0 <= committed);
+        self.index.starts.retain(|s| s.0 < committed);
+        Ok(repeated)
     }
 
     pub fn lagged(&mut self, skipped_bytes: u64) -> Result<(), String> {
@@ -286,6 +315,7 @@ mod tests {
         let summary = run(uniform(), OLDEST, &input, &index).unwrap();
         let expected = Summary {
             received: N - (to - 10),
+            repeated: 0,
             missing: to - 10,
             lags: 1,
         };
@@ -441,6 +471,66 @@ mod tests {
             lag(input);
             input.remove(11);
         });
+    }
+
+    /// Receives the first 100 records with commits after 30 and 60, and starts again from
+    /// `restored`, the number of records before the restored commit. Receives `again`, the ids
+    /// that come then.
+    fn run_with_restart(
+        restored: usize,
+        again: impl Iterator<Item = usize>,
+    ) -> Result<Summary, String> {
+        let (input, index) = written(uniform());
+        let mut checker = Checker::new(uniform(), SEG, (0, 0), None);
+        let receive = |checker: &mut Checker, i: usize| match &input[i] {
+            Rec(pos, data) => checker.record(&Record { pos: *pos, data }),
+            Lagged(_) => panic!("not a record"),
+        };
+        for i in 0..100 {
+            if i == 30 || i == 60 {
+                assert_eq!(checker.commit(), end_of(&input[i - 1]));
+            }
+            receive(&mut checker, i)?;
+        }
+        let committed = restored.checked_sub(1).map_or(0, |i| end_of(&input[i]));
+        let repeated = checker.restart(committed)?;
+        assert_eq!(repeated, 100 - restored as u64);
+        for i in again {
+            receive(&mut checker, i)?;
+        }
+        checker.finish(N, &index)
+    }
+
+    #[test]
+    fn accepts_a_restart_from_any_commit() {
+        // the last commit may not be on disk yet, or not even the first one
+        for restored in [60, 30, 0] {
+            let summary = run_with_restart(restored, restored..N as usize).unwrap();
+            let expected = Summary {
+                received: N,
+                repeated: 100 - restored as u64,
+                ..Summary::default()
+            };
+            assert_eq!(summary, expected);
+        }
+    }
+
+    #[test]
+    fn rejects_wrong_restarts() {
+        let n = N as usize;
+        let rejects = |restored, again: &mut dyn Iterator<Item = usize>, expected: &str| {
+            let err = run_with_restart(restored, again).unwrap_err();
+            assert!(err.contains(expected), "failed for another reason: {err}");
+        };
+        rejects(59, &mut (59..n), "never committed");
+        // what was received but not committed does not come again, or not all of it
+        rejects(60, &mut (100..n), "got record 100 instead of 60");
+        rejects(60, &mut (61..n), "got record 61 instead of 60");
+        rejects(60, &mut (60..80).chain(100..n), "instead of 80");
+        // what was committed comes again
+        rejects(60, &mut (59..n), "got record 59 instead of 60");
+        // nothing more comes
+        rejects(60, &mut (0..0), "the records end before 60");
     }
 
     /// The records after a lag are valid and in order, at valid positions, but not those written

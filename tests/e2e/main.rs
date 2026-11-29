@@ -6,4 +6,5 @@
 
 mod harness;
 mod persist;
+mod restart;
 mod upload;

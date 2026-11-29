@@ -57,21 +57,27 @@ pub struct Uploads {
     pub lingered: u64,
     /// Uploads after the last event, so the last one if there is any.
     pub at_end: u64,
+    /// The commit that was restored when the ring was opened, if any.
+    pub restored: Option<u64>,
+    /// Records received before the ring was opened, but not committed by then.
+    pub repeated: u64,
 }
 
 struct State<'a> {
     ctx: &'a Scenario,
     uploader: Uploader,
+    checker: Checker,
     sub: Subscription,
     rng: Rng,
-    /// Received but not uploaded: the size, the end, and when to upload it at the latest.
-    pending: Option<(usize, u64, Option<Instant>)>,
+    /// Received but not uploaded: the size, and when to upload it at the latest.
+    pending: Option<(usize, Option<Instant>)>,
     stats: Uploads,
 }
 
 impl Uploader {
     /// Receives everything until the ring shuts down, uploading and committing in between. Pass
-    /// this to `write_and_consume`. The caller finishes the checker, which needs what was written.
+    /// this to `write_and_consume`. The caller finishes the checker, which needs what was written,
+    /// or passes it to the next run on the same file.
     pub fn run(
         self,
         ctx: &Scenario,
@@ -81,6 +87,13 @@ impl Uploader {
     ) -> (Checker, Uploads) {
         runtime().block_on(async {
             let monitor = handle.monitor();
+            let mut stats = Uploads::default();
+            // before subscribing: the commit as it was restored from the file
+            let readers = monitor.readers();
+            if let Some(reader) = readers.iter().find(|r| r.name == UPLOADER) {
+                stats.restored = Some(reader.committed);
+                stats.repeated = checker.restart(reader.committed).unwrap();
+            }
             let sub = handle
                 .subscribe(SubscribeOptions {
                     reader: ReaderOptions {
@@ -100,10 +113,11 @@ impl Uploader {
             let mut state = State {
                 ctx,
                 uploader: self,
+                checker,
                 sub,
                 rng: Rng::new(ctx.seed),
                 pending: None,
-                stats: Uploads::default(),
+                stats,
             };
             while let Some(event) = state.next().await {
                 let Event::Data(batch) = event else {
@@ -130,16 +144,16 @@ impl Uploader {
 
                 let mut bytes = 0;
                 for r in batch.records() {
-                    checker.record(&r).unwrap();
+                    state.checker.record(&r).unwrap();
                     bytes += r.data.len();
                 }
                 ctx.step();
-                state.add(bytes, end).await;
+                state.add(bytes).await;
             }
             // nothing more comes, so there is no need to wait for more
             state.stats.at_end = u64::from(state.pending.is_some());
             state.upload().await;
-            (checker, state.stats)
+            (state.checker, state.stats)
         })
     }
 }
@@ -147,7 +161,7 @@ impl Uploader {
 impl State<'_> {
     /// The next event. Uploads when it is time to while waiting.
     async fn next(&mut self) -> Option<Event> {
-        if let Some((_, _, Some(deadline))) = self.pending {
+        if let Some((_, Some(deadline))) = self.pending {
             // `timeout_at` alone never times out while there is always something to receive
             if Instant::now() < deadline
                 && let Ok(event) = timeout_at(deadline, self.sub.recv()).await
@@ -160,19 +174,19 @@ impl State<'_> {
         self.sub.recv().await
     }
 
-    async fn add(&mut self, bytes: usize, end: u64) {
+    async fn add(&mut self, bytes: usize) {
         let deadline = self.uploader.linger.map(|l| Instant::now() + l);
-        let (sum, _, deadline) = self.pending.unwrap_or((0, 0, deadline));
-        self.pending = Some((sum + bytes, end, deadline));
+        let (sum, deadline) = self.pending.unwrap_or((0, deadline));
+        self.pending = Some((sum + bytes, deadline));
         if sum + bytes >= self.uploader.max_bytes {
             self.upload().await;
         }
     }
 
     async fn upload(&mut self) {
-        let Some((_, end, _)) = self.pending.take() else {
+        if self.pending.take().is_none() {
             return;
-        };
+        }
         sleep(match self.uploader.delay {
             Delay::Fixed(delay) => delay,
             Delay::Random(max) => {
@@ -183,7 +197,7 @@ impl State<'_> {
         })
         .await;
         // only now: after a crash, what was not uploaded must come again
-        self.sub.commit(end);
+        self.sub.commit(self.checker.commit());
         self.stats.uploads += 1;
         self.ctx.step();
     }
