@@ -1,8 +1,7 @@
 //! Local readers on the ring thread.
 //!
-//! A lossy reader behind the memory window reads from disk, and gets `Lagged` only once it is
-//! behind `tail`. A blocking reader still holds the writer at the memory window rather than at
-//! the disk, so it never reads from disk.
+//! A reader behind the memory window reads from disk. A lossy one gets `Lagged` once it is
+//! behind `tail`; a blocking one holds the writer before `tail` passes it.
 
 use std::cell::Cell;
 use std::fmt;
@@ -35,8 +34,9 @@ pub enum ReaderKind {
     #[default]
     Lossy,
     /// The writer waits for the reader (queue semantics): it does not move to a segment that
-    /// would drop unread records from the memory window. A reader that is not read stops the
-    /// writer.
+    /// would move `tail` past the reader, so the reader loses nothing. This happens only when
+    /// the reader is about a disk lap behind; before that, it reads from disk. A reader that is
+    /// not read stops the writer.
     Blocking,
 }
 
@@ -67,8 +67,7 @@ impl Default for LagPolicy {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StartAt {
     /// The oldest record a lossy reader can read: `cold_guard_segments` after `Ring::tail` (at
-    /// most `Ring::mem_low`). For a blocking reader, the oldest record in the memory window
-    /// (`Ring::mem_low`).
+    /// most `Ring::mem_low`). For a blocking reader, `Ring::tail`.
     Oldest,
     /// The write position: only records appended from now on.
     #[default]
@@ -112,8 +111,8 @@ impl Ring {
     /// Creates a reader. Fails with `InvalidInput` if the name is invalid, already used by a
     /// live reader, or there are too many names, or `StartAt::Committed` is used without a name.
     ///
-    /// A blocking reader cannot start before the memory window yet: if its committed position
-    /// is older, it fails with `NotFound`.
+    /// A blocking reader whose committed position is older than `tail` fails with `NotFound`:
+    /// those records are gone, and it cannot lose any.
     pub fn reader(&self, opts: ReaderOptions) -> io::Result<Reader> {
         new_reader(&self.inner, opts)
     }
@@ -122,10 +121,10 @@ impl Ring {
 pub(crate) fn new_reader(inner: &Rc<Inner>, opts: ReaderOptions) -> io::Result<Reader> {
     let core = &inner.core;
     let name = opts.name.as_deref().map(encode_name).transpose()?;
-    // a blocking reader holds the writer at the memory window, so it must start inside it
     let oldest = match opts.kind {
         ReaderKind::Lossy => guard_end(inner).min(core.mem_low()),
-        ReaderKind::Blocking => core.mem_low(),
+        // never overtaken by tail, so no guard is needed
+        ReaderKind::Blocking => core.tail(),
     };
     let pos = match opts.start {
         StartAt::Oldest => oldest,
@@ -145,10 +144,10 @@ pub(crate) fn new_reader(inner: &Rc<Inner>, opts: ReaderOptions) -> io::Result<R
             "the committed position is not a record boundary",
         ));
     }
-    if opts.kind == ReaderKind::Blocking && pos < core.mem_low() {
+    if opts.kind == ReaderKind::Blocking && pos < core.tail() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "the committed position is older than the memory window",
+            "the committed position is older than tail",
         ));
     }
     let commit = name
@@ -305,17 +304,14 @@ impl Reader {
 
     /// Moves to `pos`, which must be a record boundary: a position returned by `append`, a
     /// `Record::next_pos`, `tail` or `mem_low`. For a lossy reader, a position older than `tail`
-    /// makes the next read return `Lagged`; a blocking reader rejects a position older than the
-    /// memory window with `NotInMemory`.
+    /// makes the next read return `Lagged`; a blocking reader rejects it with `InvalidPosition`.
     pub fn seek(&mut self, pos: u64) -> Result<(), ReadError> {
         let core = &self.inner.core;
         if pos > core.write_pos() || !pos.is_multiple_of(FRAME_HDR) {
             return Err(ReadError::InvalidPosition);
         }
-        if self.kind == ReaderKind::Blocking && pos < core.mem_low() {
-            return Err(ReadError::NotInMemory {
-                mem_low: core.mem_low(),
-            });
+        if self.kind == ReaderKind::Blocking && pos < core.tail() {
+            return Err(ReadError::InvalidPosition);
         }
         self.cold = None;
         self.set_pos(pos);
@@ -337,11 +333,6 @@ impl Reader {
 
     /// One step in the cold range (`pos < mem_low`, after `check_lag`).
     fn read_cold(&mut self) -> Result<Cold, ReadError> {
-        debug_assert_eq!(
-            self.kind,
-            ReaderKind::Lossy,
-            "a blocking reader read from disk"
-        );
         // after stepping over a segment end, the next segment may be too close to tail
         self.check_lag()?;
         let pos = self.pos.get();
@@ -430,6 +421,11 @@ impl Reader {
     fn lag_target(&self) -> Option<u64> {
         let core = &self.inner.core;
         let (pos, tail, mem_low) = (self.pos.get(), core.tail(), core.mem_low());
+        if self.kind == ReaderKind::Blocking {
+            // tail never passes it, so it needs no guard either
+            debug_assert!(pos >= tail, "a blocking reader lagged");
+            return None;
+        }
         let cold = self.cold.as_ref();
         let behind = pos < tail && !cold.is_some_and(|c| c.holds(pos));
         let guarded = pos < mem_low
@@ -438,7 +434,6 @@ impl Reader {
         if !behind && !guarded {
             return None;
         }
-        debug_assert_eq!(self.kind, ReaderKind::Lossy, "a blocking reader lagged");
         let geo = core.geometry();
         // past the guard too, or the reader would lag again at once
         Some(match self.lag_policy {

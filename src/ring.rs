@@ -98,7 +98,8 @@ pub enum ReadError {
     /// The position is older than the memory window (`Ring::mem_low`): `Ring::read_hot` reads
     /// only from memory, and a blocking reader cannot move there.
     NotInMemory { mem_low: u64 },
-    /// The position is past the write position or not 8-byte aligned.
+    /// The position is past the write position or not 8-byte aligned, or, for a blocking
+    /// reader, older than `tail`.
     InvalidPosition,
     /// The frame at `pos` is corrupt (a bad length, or a per-record crc mismatch).
     Corrupt { pos: u64 },

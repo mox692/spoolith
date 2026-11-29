@@ -31,8 +31,10 @@ pub(crate) enum AppendError {
 pub(crate) enum Stall {
     /// The runway is full (I2). Wait for a flush to complete.
     Durability,
-    /// Moving to the next segment would drop data a blocking reader has not read yet from the
-    /// memory window. Wait for the reader to reach `reader_stall_at`.
+    /// Moving to the next segment would move `tail` past a blocking reader: its next flush would
+    /// overwrite records the reader has not read, on disk. Wait for the reader to reach
+    /// `reader_stall_at`. A reader behind the memory window only reads from disk; it does not
+    /// stop the writer.
     Reader,
 }
 
@@ -252,11 +254,12 @@ impl RingCore {
         if seg_end > budget {
             return Err(Stall::Durability.into());
         }
-        let mem_low = self.geo.mem_low(self.mem_valid_low, seg_end);
-        if mem_low > self.min_blocking_pos() {
-            self.reader_stall_at.set(Some(mem_low));
+        let tail = self.geo.tail(self.tail_floor, seg_end);
+        if tail > self.min_blocking_pos() {
+            self.reader_stall_at.set(Some(tail));
             return Err(Stall::Reader.into());
         }
+        let mem_low = self.geo.mem_low(self.mem_valid_low, seg_end);
         if w < seg_end {
             // SAFETY: [w, w + 8) is at or after write and within the current segment (by alignment the remainder is 0 or >= 8).
             unsafe { self.mem.write_end_marker(self.geo.mem_off(w)) };
@@ -264,7 +267,7 @@ impl RingCore {
         self.write.set(seg_end);
         self.mirror.write.store(seg_end, Ordering::Relaxed);
         self.seg_end.set(seg_end + self.geo.seg_size());
-        self.tail.set(self.geo.tail(self.tail_floor, seg_end));
+        self.tail.set(tail);
         self.mem_low.set(mem_low);
         self.mirror.tail.store(self.tail.get(), Ordering::Relaxed);
         self.mirror.mem_low.store(mem_low, Ordering::Relaxed);
@@ -292,9 +295,9 @@ impl RingCore {
         min
     }
 
-    /// Registers a blocking reader at `pos`, which must be at or after `mem_low`.
+    /// Registers a blocking reader at `pos`, which must be at or after `tail`.
     pub fn register_blocking_reader(&self, pos: &Rc<Cell<u64>>) {
-        debug_assert!(pos.get() >= self.mem_low.get());
+        debug_assert!(pos.get() >= self.tail.get());
         self.blocking_readers.borrow_mut().push(Rc::downgrade(pos));
     }
 
@@ -575,8 +578,8 @@ impl RingCore {
         for r in self.blocking_readers.borrow().iter() {
             if let Some(pos) = r.upgrade() {
                 assert!(
-                    pos.get() >= mem_low,
-                    "blocking reader at {} < mem_low={mem_low}",
+                    pos.get() >= tail,
+                    "blocking reader at {} < tail={tail}",
                     pos.get()
                 );
             }
