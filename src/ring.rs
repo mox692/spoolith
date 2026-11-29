@@ -105,8 +105,11 @@ pub enum ReadError {
     /// A `Reader` fell behind the memory window and skipped to `mem_low`.
     Lagged { skipped_bytes: u64 },
     /// The ring is closed (or failed) and a `Reader` has read every record it will ever see.
-    /// Records only on disk cannot be read once the ring stops being open.
     Closed,
+    /// The ring is closed (or failed) while a `Reader` is behind the memory window: the records
+    /// from `pos` on are only on disk, and reading from disk has stopped. Unlike `Closed`,
+    /// records were left unread.
+    Unreachable { pos: u64 },
     /// Reading from disk failed.
     Io { kind: io::ErrorKind },
 }
@@ -123,6 +126,10 @@ impl fmt::Display for ReadError {
                 write!(f, "the reader lagged and skipped {skipped_bytes} bytes")
             }
             ReadError::Closed => f.write_str("the ring is closed and every record has been read"),
+            ReadError::Unreachable { pos } => write!(
+                f,
+                "the ring is closed and the records from {pos} on can no longer be read from disk"
+            ),
             ReadError::Io { kind } => write!(f, "reading from disk failed: {kind}"),
         }
     }

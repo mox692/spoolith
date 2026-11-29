@@ -234,9 +234,10 @@ fn subscribe_fails_after_the_driver_stops() {
 }
 
 /// A subscription behind the memory window gets what was read from disk before the shutdown,
-/// then ends: no error, since nothing more will come
+/// then `Event::Error(Unreachable)`: it must not end quietly, which would mean that every record
+/// was delivered
 #[test]
-fn lagging_subscription_ends_at_shutdown() {
+fn lagging_subscription_reports_unreachable_at_shutdown() {
     let cfg = config(2, 16, 1);
     let disk = new_disk(&cfg);
     with_ring(&cfg, &disk, async |ring| {
@@ -260,16 +261,19 @@ fn lagging_subscription_ends_at_shutdown() {
             e => panic!("unexpected {e:?}"),
         };
         ring.shutdown().await.unwrap();
-        while let Some(event) = within_timeout(sub.recv()).await {
-            match event {
-                Event::Data(batch) => got += batch.len(),
+        let unreachable = loop {
+            match within_timeout(sub.recv()).await {
+                Some(Event::Data(batch)) => got += batch.len(),
+                Some(Event::Error(ReadError::Unreachable { pos })) => break pos,
                 e => panic!("unexpected {e:?}"),
             }
-        }
+        };
         assert!(
             got < oracle.len(),
             "only the chunks read before the shutdown"
         );
+        assert_eq!(unreachable, oracle[got].0);
+        assert!(within_timeout(sub.recv()).await.is_none());
     });
 }
 
