@@ -65,7 +65,9 @@ jobs:
   miri-unit-tests:
     runs-on: ubuntu-latest
     env:
-      RUSTFLAGS: ""
+      # crc32c then uses the CRC instruction. Miri would interpret its software version, which
+      # is much slower
+      RUSTFLAGS: -Ctarget-feature=+sse4.2
       MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-strict-provenance
       PROPTEST_CASES: "10"
     steps:
@@ -74,12 +76,18 @@ jobs:
         with:
           components: miri
       - uses: Swatinem/rust-cache@v2
-      - run: cargo miri test --lib --no-fail-fast
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      # `cargo miri test` runs the tests one at a time; nextest runs each in its own process
+      - run: cargo miri nextest run --lib --no-fail-fast -j 4
 
   miri-integration-tests:
     runs-on: ubuntu-latest
     env:
-      RUSTFLAGS: ""
+      # crc32c then uses the CRC instruction. Miri would interpret its software version, which
+      # is much slower
+      RUSTFLAGS: -Ctarget-feature=+sse4.2
       MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-strict-provenance
       PROPTEST_CASES: "10"
     steps:
