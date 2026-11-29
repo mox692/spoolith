@@ -70,8 +70,8 @@ impl Record<'_> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppendError {
-    /// No room until a flush completes or a blocking reader moves on. Only `try_append` returns
-    /// this; `append` waits.
+    /// No room until a flush completes, a blocking reader moves on, or a `SharedSlice` is
+    /// dropped. Only `try_append` returns this; `append` waits.
     Full,
     /// The payload is longer than `Ring::max_payload`.
     TooLarge,
@@ -265,8 +265,8 @@ impl Ring {
         ))
     }
 
-    /// Appends a record and returns its position, or `Full` if the runway is full (a flush is
-    /// requested). Does not wait.
+    /// Appends a record and returns its position, or `Full` if there is no room (a flush is
+    /// requested if that helps). Does not wait.
     #[inline]
     pub fn try_append(&self, payload: &[u8]) -> Result<u64, AppendError> {
         let inner = &*self.inner;
@@ -295,6 +295,8 @@ impl Ring {
             }
             // a flush does not help; the reader wakes the writer when it reaches `reader_stall_at`
             core::AppendError::Stall(core::Stall::Reader) => AppendError::Full,
+            // nor here; returning the lease wakes the appends waiting in `wait_for_lease`
+            core::AppendError::Stall(core::Stall::Lease) => AppendError::Full,
             core::AppendError::TooLarge => AppendError::TooLarge,
             core::AppendError::Blocked => {
                 // appending could reuse the memory the closure is borrowing
@@ -310,8 +312,8 @@ impl Ring {
         }
     }
 
-    /// Appends a record and returns its position. If there is no room, waits for a flush or for
-    /// the blocking readers to move on.
+    /// Appends a record and returns its position. If there is no room, waits for a flush, for the
+    /// blocking readers to move on, or for `SharedSlice`s to be dropped.
     pub async fn append(&self, payload: &[u8]) -> Result<u64, AppendError> {
         let mut stalled = None;
         loop {
@@ -325,6 +327,10 @@ impl Ring {
                 }
             }
             stalled.get_or_insert_with(|| self.inner.stats.timer());
+            if let Some(seg_start) = self.inner.core.lease_stall_at() {
+                self.wait_for_lease(seg_start).await;
+                continue;
+            }
             let durable = self.inner.core.durable();
             let on_reader = self.inner.core.reader_stall_at().is_some();
             Wait::new(self.inner.clone(), move |inner| {
@@ -337,6 +343,21 @@ impl Ring {
             })
             .await;
         }
+    }
+
+    /// Waits until no lease keeps the writer out of the segment at `seg_start`, or the ring is
+    /// closed.
+    async fn wait_for_lease(&self, seg_start: u64) {
+        let mut wait = pin!(Wait::new(self.inner.clone(), move |inner| {
+            let free = !inner.core.is_lease_stalled(seg_start);
+            (free || inner.state.get() != State::Open).then_some(())
+        }));
+        poll_fn(|cx| {
+            // before `wait` checks the lease, so that its return is not missed
+            self.inner.core.leases().wake_on_return(cx.waker());
+            wait.as_mut().poll(cx)
+        })
+        .await
     }
 
     /// Flush barrier: resolves to the current write position once everything before it is

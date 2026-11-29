@@ -11,12 +11,14 @@ use crate::header::{
     FLAG_CHECKSUM_PER_RECORD, FLAG_CLEAN_SHUTDOWN, Header, MAX_READERS, ReaderSlot,
 };
 use crate::io::{FlushJob, Storage};
+use crate::lease::{Lease, Leases};
 use crate::loom::sync::Arc;
 use crate::loom::sync::atomic::Ordering;
 use crate::memory::RingMemory;
 use crate::monitor::Mirror;
 use crate::pos::Geometry;
 use crate::recovery::{self, Recovered};
+use crate::shared::SharedSlice;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AppendError {
@@ -36,6 +38,8 @@ pub(crate) enum Stall {
     /// `reader_stall_at`. A reader behind the memory window only reads from disk; it does not
     /// stop the writer.
     Reader,
+    /// The memory of the next segment is leased to a `SharedSlice`. Wait for it to be dropped.
+    Lease,
 }
 
 impl From<Stall> for AppendError {
@@ -121,6 +125,9 @@ pub(crate) struct RingCore {
     blocking_readers: RefCell<Vec<Weak<Cell<u64>>>>,
     /// Set while the writer is stalled on a blocking reader: the position the readers must reach.
     reader_stall_at: Cell<Option<u64>>,
+    leases: Arc<Leases>,
+    /// Set while the writer is stalled on a lease: the start of the segment it wants to enter.
+    lease_stall_at: Cell<Option<u64>>,
     /// The positions above, for other threads.
     mirror: Arc<Mirror>,
 }
@@ -201,6 +208,8 @@ impl RingCore {
             clean_written: Cell::new(false),
             blocking_readers: RefCell::new(Vec::new()),
             reader_stall_at: Cell::new(None),
+            leases: Arc::new(Leases::new(geo.mem_segs() as usize)),
+            lease_stall_at: Cell::new(None),
             mirror: Arc::default(),
         };
         core.publish_positions();
@@ -222,7 +231,9 @@ impl RingCore {
             0
         };
         // SAFETY: [pos, pos + need) lies within the writer's segment at or after write, and is
-        // referenced by neither the I/O backend (which reads only [durable, inflight_end)) nor any reader.
+        // referenced by neither the I/O backend (which reads only [durable, inflight_end)) nor any
+        // reader. The slot had no leases when the writer entered the segment, and a SharedSlice
+        // made since then ends at or before write.
         unsafe { self.mem.write_frame(self.geo.mem_off(pos), crc, payload) };
         self.write.set(pos + need);
         self.mirror.write.store(pos + need, Ordering::Relaxed);
@@ -239,6 +250,7 @@ impl RingCore {
             return Err(AppendError::TooLarge);
         }
         self.reader_stall_at.set(None);
+        self.lease_stall_at.set(None);
         self.recompute_limit();
         let w = self.write.get();
         if w + need <= self.limit.get() {
@@ -258,6 +270,10 @@ impl RingCore {
         if tail > self.min_blocking_pos() {
             self.reader_stall_at.set(Some(tail));
             return Err(Stall::Reader.into());
+        }
+        if !self.leases.is_free(self.geo.mem_slot(seg_end)) {
+            self.lease_stall_at.set(Some(seg_end));
+            return Err(Stall::Lease.into());
         }
         let mem_low = self.geo.mem_low(self.mem_valid_low, seg_end);
         if w < seg_end {
@@ -309,6 +325,21 @@ impl RingCore {
     /// A blocking reader reached `reader_stall_at` (or went away); the writer may retry.
     pub fn clear_reader_stall(&self) {
         self.reader_stall_at.set(None);
+    }
+
+    pub fn leases(&self) -> &Leases {
+        &self.leases
+    }
+
+    /// While the writer is stalled on a lease: the start of the segment it wants to enter.
+    pub fn lease_stall_at(&self) -> Option<u64> {
+        self.lease_stall_at.get()
+    }
+
+    /// The writer still cannot enter the segment at `seg_start` because of a lease.
+    pub fn is_lease_stalled(&self, seg_start: u64) -> bool {
+        // once the writer is in the segment, leases on the slot are on its new records
+        self.seg_end.get() == seg_start && !self.leases.is_free(self.geo.mem_slot(seg_start))
     }
 
     fn publish_positions(&self) {
@@ -460,6 +491,41 @@ impl RingCore {
                 out: f(payload),
             },
         })
+    }
+
+    /// Shares the records from `pos` (`mem_low <= pos < end <= write`, a record boundary) that
+    /// are in its segment and before `end` (a record boundary), until their payloads add up to
+    /// at least `max_bytes`. Returns None for a segment-end marker.
+    pub fn share_hot(
+        &self,
+        pos: u64,
+        end: u64,
+        max_bytes: usize,
+    ) -> Result<Option<SharedSlice>, CorruptFrame> {
+        let seg_end = self.geo.seg_end(pos);
+        let end = end.min(seg_end);
+        let (mut next, mut bytes) = (pos, 0);
+        while next < end && (next == pos || bytes < max_bytes) {
+            match self.read_hot(next, <[u8]>::len) {
+                Ok(HotRead::Record { next: n, out }) => {
+                    bytes += out;
+                    next = n;
+                }
+                Ok(HotRead::SegmentEnd { .. }) => break,
+                Err(e) if next == pos => return Err(e),
+                // the next call reports it
+                Err(_) => break,
+            }
+        }
+        if next == pos {
+            return Ok(None);
+        }
+        let lease = Lease::new(&self.leases, self.geo.mem_slot(pos));
+        // SAFETY: [pos, next) was just read as whole record frames of the leased segment, all
+        // before write.
+        let slice =
+            unsafe { SharedSlice::new(self.mem.clone(), self.geo.mem_off(pos), pos, next, lease) };
+        Ok(Some(slice))
     }
 
     /// Decodes the frame at `pos`; `buf` holds the bytes from `pos` to the end of its segment.

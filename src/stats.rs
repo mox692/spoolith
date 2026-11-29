@@ -26,8 +26,8 @@ mod imp {
         /// Header bytes written, one header per completed flush.
         pub header_bytes: u64,
         pub flush_failures: u64,
-        /// Calls to `Ring::append` that had to wait: for a flush to free the runway, or for a
-        /// blocking reader to move on.
+        /// Calls to `Ring::append` that had to wait: for a flush to free the runway, for a
+        /// blocking reader to move on, or for a `SharedSlice` to be dropped.
         pub stalls: u64,
         /// Total time those calls waited.
         pub stall_nanos: u64,

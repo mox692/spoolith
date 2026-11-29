@@ -1,8 +1,9 @@
 //! Reading from disk while the writer laps it: random interleavings of appends, flushes, reads,
-//! out-of-order completion of reads from disk, read errors and power loss.
+//! out-of-order completion of reads from disk, read errors, slices held for a while and power
+//! loss.
 //!
-//! Checks that every record a reader returns is the one written at its position, that a reader
-//! only moves forward, and that `Lagged` lands exactly on `tail`.
+//! Checks that every record a reader returns is the one written at its position, that a held
+//! slice never changes, that a reader only moves forward, and that `Lagged` lands exactly on `tail`.
 
 use std::collections::BTreeMap;
 
@@ -10,17 +11,22 @@ use proptest::prelude::*;
 use tokio::task::spawn_local;
 
 use super::ring::runtime;
-use super::{MAX_PAYLOAD, payload, small_config};
+use super::{MAX_PAYLOAD, Records, payload, small_config};
 use crate::config::{ChecksumMode, Config};
 use crate::io::sim::{HeldReads, SimDisk, SimRng};
 use crate::reader::{LagPolicy, Reader, ReaderKind, ReaderOptions, StartAt};
 use crate::ring::{AppendError, ReadError, Ring};
+use crate::shared::SharedSlice;
 
 #[derive(Debug, Clone)]
 enum Op {
     Append(usize),
     Flush,
     Read(usize),
+    /// Share records and hold the slice
+    Share(usize),
+    /// Drop the i-th held slice (modulo the number held)
+    DropSlice(usize),
     /// Run the i-th held read (modulo the number held)
     RunRead(usize),
     FailRead(usize),
@@ -36,6 +42,8 @@ fn op() -> impl Strategy<Value = Op> {
         12 => prop_oneof![0usize..200, 0..=MAX_PAYLOAD].prop_map(Op::Append),
         4 => Just(Op::Flush),
         4 => prop_oneof![3 => 1usize..300, 1 => 1..3 * MAX_PAYLOAD].prop_map(Op::Read),
+        2 => (1usize..2 * MAX_PAYLOAD).prop_map(Op::Share),
+        2 => any::<usize>().prop_map(Op::DropSlice),
         1 => any::<usize>().prop_map(Op::RunRead),
         1 => any::<usize>().prop_map(Op::FailRead),
         1 => (prop_oneof![3 => Just(ReaderKind::Lossy), 1 => Just(ReaderKind::Blocking)], lag_policy())
@@ -92,6 +100,8 @@ struct Sim {
     reader: Reader,
     kind: ReaderKind,
     policy: LagPolicy,
+    /// Slices held, with the records they had when they were made
+    slices: Vec<(SharedSlice, Records)>,
     /// Every record written, by position. Records lost in a power loss are removed.
     oracle: BTreeMap<u64, Vec<u8>>,
     next_id: u64,
@@ -114,6 +124,10 @@ fn oldest_of(kind: ReaderKind, lag_policy: LagPolicy) -> ReaderOptions {
 
 const AT_TAIL: LagPolicy = LagPolicy::Oldest { slack_segments: 0 };
 
+fn contents(slice: &SharedSlice) -> Records {
+    slice.records().map(|r| (r.pos, r.data.to_vec())).collect()
+}
+
 impl Sim {
     fn open(cfg: Config, disk: SimDisk) -> Sim {
         let reads = HeldReads::new(&disk);
@@ -130,6 +144,7 @@ impl Sim {
             reader,
             kind: ReaderKind::Lossy,
             policy: AT_TAIL,
+            slices: Vec::new(),
             oracle: BTreeMap::new(),
             next_id: 0,
         }
@@ -146,10 +161,11 @@ impl Sim {
                             self.oracle.insert(pos, p);
                             break;
                         }
-                        // held by the blocking reader: waiting would never end, as nothing reads
-                        // while this op runs
+                        // held by the blocking reader or a slice: waiting would never end, as
+                        // nothing reads or drops slices while this op runs
                         Err(AppendError::Full)
-                            if self.ring.inner.core.reader_stall_at().is_some() =>
+                            if self.ring.inner.core.reader_stall_at().is_some()
+                                || self.ring.inner.core.lease_stall_at().is_some() =>
                         {
                             break;
                         }
@@ -164,6 +180,11 @@ impl Sim {
                 self.ring.flush().await.unwrap();
             }
             Op::Read(max) => self.read(max),
+            Op::Share(max) => self.share(max),
+            Op::DropSlice(i) if !self.slices.is_empty() => {
+                self.slices.swap_remove(i % self.slices.len());
+            }
+            Op::DropSlice(_) => {}
             Op::RunRead(i) if self.reads.len() > 0 => self.reads.run(i % self.reads.len()),
             Op::FailRead(i) if self.reads.len() > 0 => self.reads.fail(i % self.reads.len()),
             Op::RunRead(_) | Op::FailRead(_) => {}
@@ -177,6 +198,32 @@ impl Sim {
         }
         // includes: no blocking reader is behind tail
         self.ring.inner.core.check_invariants();
+        for (slice, expected) in &self.slices {
+            assert_eq!(&contents(slice), expected, "a held slice changed");
+        }
+    }
+
+    fn share(&mut self, max: usize) {
+        let before = self.reader.position();
+        match self.reader.next_shared(max) {
+            Ok(Some(slice)) => {
+                let records = contents(&slice);
+                assert!(!records.is_empty() && slice.start_pos() >= before);
+                assert_eq!(slice.end_pos(), self.reader.position());
+                for (pos, data) in &records {
+                    assert_eq!(self.oracle.get(pos), Some(data), "wrong record at {pos}");
+                }
+                self.slices.push((slice, records));
+            }
+            Ok(None) => {}
+            Err(ReadError::NotInMemory { mem_low }) => assert!(before < mem_low),
+            Err(ReadError::Lagged { skipped_bytes }) => {
+                assert_eq!(self.kind, ReaderKind::Lossy, "a blocking reader lagged");
+                assert_eq!(self.reader.position(), self.lag_target());
+                assert_eq!(before + skipped_bytes, self.reader.position());
+            }
+            Err(e) => panic!("{e:?} at {before}"),
+        }
     }
 
     fn read(&mut self, max: usize) {
@@ -243,6 +290,8 @@ impl Sim {
         self.oracle = sim.oracle;
         self.oracle.retain(|&pos, _| pos < head);
         self.next_id = sim.next_id;
+        // they outlive their ring
+        self.slices = sim.slices;
     }
 
     /// Finally a new reader reads everything readable, running every read
