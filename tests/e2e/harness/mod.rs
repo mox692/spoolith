@@ -1,5 +1,65 @@
 pub mod checker;
+pub mod disk;
 pub mod record;
+pub mod ring;
+pub mod watchdog;
+
+use std::panic::resume_unwind;
+use std::path::Path;
+use std::thread::ScopedJoinHandle;
+use std::time::Duration;
+
+use spoolith::{Config, SyncMode};
+use tokio::runtime::{Builder, LocalOptions, LocalRuntime};
+
+/// The size of a ring.
+#[derive(Clone, Copy, Debug)]
+pub struct Shape {
+    pub segment_size: u32,
+    pub memory_segments: u32,
+    pub disk_segments: u32,
+    pub runway_segments: u32,
+}
+
+/// Laps hundreds of times within a second.
+pub const SMALL: Shape = Shape {
+    segment_size: 4 << 10,
+    memory_segments: 4,
+    disk_segments: 16,
+    runway_segments: 2,
+};
+
+impl Shape {
+    pub fn config(&self, path: &Path) -> Config {
+        let mut cfg = Config::new(path, self.disk_segments);
+        cfg.segment_size = self.segment_size;
+        cfg.memory_segments = self.memory_segments;
+        cfg.runway_segments = self.runway_segments;
+        cfg.max_flush_bytes =
+            u64::from(self.segment_size) * u64::from(self.runway_segments.div_ceil(2));
+        cfg.flush_threshold = cfg.max_flush_bytes;
+        cfg.flush_interval = Duration::from_millis(5);
+        // these tests cannot cut the power, and syncing is slow, above all on macOS
+        cfg.sync = SyncMode::None;
+        cfg
+    }
+
+    pub fn disk_bytes(&self) -> u64 {
+        u64::from(self.segment_size) * u64::from(self.disk_segments)
+    }
+}
+
+pub fn runtime() -> LocalRuntime {
+    Builder::new_current_thread()
+        .enable_time()
+        .build_local(LocalOptions::default())
+        .unwrap()
+}
+
+/// Joins the thread. If it panicked, panics with the same message.
+pub fn join<T>(thread: ScopedJoinHandle<'_, T>) -> T {
+    thread.join().unwrap_or_else(|e| resume_unwind(e))
+}
 
 /// SplitMix64. The same seed gives the same inputs; how the threads interleave still differs.
 pub struct Rng(u64);
