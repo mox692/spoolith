@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::task::spawn_local;
 
 use super::ring::{config, new_disk, open, runtime};
-use super::{MAX_PAYLOAD, Records, SimRing, payload, read_to};
+use super::{MAX_PAYLOAD, Records, SimRing, TEST_TIMEOUT, payload, read_to};
 use crate::config::Config;
 use crate::io::sim::{SimDisk, SimRng};
 use crate::reader::{Reader, ReaderKind, ReaderOptions, StartAt};
@@ -110,7 +110,7 @@ fn commit_from_another_thread_is_flushed() {
         std::thread::spawn(move || handle.commit(end))
             .join()
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(TEST_TIMEOUT, async {
             while durable_commit(&cfg, &disk, "remote") != Some(end) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }

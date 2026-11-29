@@ -15,6 +15,7 @@ mod ring;
 mod shutdown;
 
 use std::io;
+use std::time::Duration;
 
 use crate::config::{ChecksumMode, Config};
 use crate::core::{AppendError, HotRead, RingCore};
@@ -23,6 +24,10 @@ use crate::header::FLAG_CHECKSUM_PER_RECORD;
 use crate::io::sim::{SimDisk, SimStorage};
 use crate::io::{Flusher, Storage};
 use crate::pos::Geometry;
+
+/// How long a test waits before it decides that it hangs. Miri on a slow CI machine can take
+/// more than 10 s for a wait that is instant natively
+pub(crate) const TEST_TIMEOUT: Duration = Duration::from_secs(if cfg!(miri) { 60 } else { 10 });
 
 pub(crate) const S: u32 = 4096;
 /// The payload length that exactly fills one segment
