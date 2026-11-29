@@ -284,10 +284,13 @@ cargo bench --bench scenarios -- \
 instruction count の対象（`benches/instructions`）。各ベンチは ring を `setup`（数えない）で作り、戻り値で返す（drop と I/O thread の join を数えないため）:
 
 - **append**: driver を動かさずに `Ring::try_append` を 1000 回呼ぶ。runway に収まる件数なので flush が起きず、I/O thread がいつ動くかに左右されない。payload 16 / 64 / 256 / 1024 B × `ChecksumMode` None / PerRecord。
-- **read**: 1000 件を `Reader::read_with`（1 件ずつ）と `read_batch_with`（1 回で全部）で読む。payload 64 / 1024 B。
+- **read**: 1000 件を `Reader::read_with`（1 件ずつ、`read_each`）と `read_batch_with`（1 回で全部、`read_batch`）で読む。payload 64 / 1024 B。
+  - **ライブラリに渡す closure は、`#[library_benchmark]` の関数の外に置く。** Callgrind は、名前が `*::__gungraun_wrapper_mod::*` に一致する関数に入るたびに、計測の ON / OFF を切り替える。closure が中にあると、`Reader::read_batch_with::<…>` などの名前もこのパターンに一致する。その結果、どこまで inline されるかで数える範囲が変わる。ライブラリの処理が変わらなくても、計測値が約 3 倍になったことがある。
+  - この問題を直すときに測り方が変わったので、古い値と比べないようにベンチの名前も変えた（以前は `read_with` / `read_batch_with`）。
 - **recovery**: 4 MiB 書いたファイルに対する `Ring::open`。clean shutdown 後と crash 後（O と同じ作り方）。syscall の中身は数えられないが、recovery の user 空間の処理、メモリの prefault、thread の起動は数えられる。
 - 数えるのは全 thread の合計（gungraun の `total`）。同じ環境で 2 回走らせると同じ値になることを確認した。
 - 公開 API だけで測れているので、`bench-internals` feature は作らない。
+- rustc の版は `bench.yml` で固定する。過去の run の値と比べるので、rustc が変わると、コードが同じでも命令数が変わりうる。rustc の更新は、他の変更と混ぜずに専用の PR で行う。L2 は base と head を同じ rustc でビルドするので固定しない。
 - 残る揺れ: glibc の `memcpy` などは CPU の機能（AVX2 など）を見て実装を選ぶ。Valgrind が見せる CPU の機能は runner の CPU にある程度依存するので、runner の CPU が変わると命令数が少し変わりうる。閾値（3 %）はこれを見て調整する（§7）。
 - Docker の中では、gungraun が ASLR を切るのに使う `setarch` が既定の seccomp で拒否される。手元の Docker で回すときは `--security-opt seccomp=unconfined` を付ける（GitHub-hosted runner は container ではないので不要）。
 
