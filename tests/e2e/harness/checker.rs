@@ -89,6 +89,16 @@ impl Checker {
         }
     }
 
+    /// Where the last record ended.
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// The id after the last record.
+    pub fn next_id(&self) -> u64 {
+        self.next_id
+    }
+
     /// Everything so far is about to be committed. Returns the position to commit.
     pub fn commit(&mut self) -> u64 {
         self.commits.push((self.end, self.next_id));

@@ -1,14 +1,18 @@
 //! An uploader that goes on where it left off after a restart, in the same file and with the same
 //! name.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use spoolith::{Config, Event, Ring, SubscribeOptions, Subscription, Visibility};
+use tokio::task::spawn_local;
 
 use crate::harness::checker::{Checker, Summary};
 use crate::harness::disk::verify_disk;
 use crate::harness::record::Records;
 use crate::harness::ring::{Pace, Stop, Written, write_and_consume};
-use crate::harness::uploader::Delay;
-use crate::harness::{MEDIUM, SMALL, Shape, watchdog};
+use crate::harness::uploader::{Delay, reader_options};
+use crate::harness::watchdog::Scenario;
+use crate::harness::{MEDIUM, SMALL, Shape, runtime, watchdog};
 use crate::upload::{config, each_length, slow};
 
 /// Each run laps the disk `laps` times, and ends with a clean shutdown, which waits for the last
@@ -68,4 +72,181 @@ fn clean_restarts_small() {
 #[test]
 fn clean_restarts_medium() {
     clean_restarts(MEDIUM, 2, 512 << 10, Duration::from_millis(40));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum End {
+    /// A clean shutdown, which gives up waiting for the uploader to commit.
+    Shutdown,
+    /// The runtime is dropped, with the driver in it. Like in a crash, nothing more is flushed.
+    Drop,
+}
+
+const GIVE_UP: Duration = Duration::from_millis(50);
+
+/// Flushes only when told to, or when an append needs room. So it is known what is on disk.
+fn manual_flushes(ctx: &Scenario, shape: Shape) -> Config {
+    let mut cfg = config(ctx, shape);
+    cfg.flush_interval = Duration::from_secs(3600);
+    cfg.flush_threshold = u64::MAX;
+    cfg.shutdown_timeout = GIVE_UP;
+    cfg
+}
+
+async fn append(ring: &Ring, written: &mut Written, count: u64) {
+    for _ in 0..count {
+        let payload = written.records.payload(written.next_id);
+        let pos = ring.append(&payload).await.unwrap();
+        written.index.record(pos, written.next_id);
+        written.next_id += 1;
+    }
+}
+
+/// Subscribes like the uploader. Each record is an event, so that the test can stop after any.
+async fn subscribe(ring: &Ring) -> std::io::Result<Subscription> {
+    let opts = SubscribeOptions {
+        reader: reader_options(Visibility::Durable),
+        max_batch_bytes: 1,
+        ..Default::default()
+    };
+    ring.handle().subscribe(opts).await
+}
+
+async fn receive(ctx: &Scenario, sub: &mut Subscription, checker: &mut Checker, next_id: u64) {
+    while checker.next_id() < next_id {
+        match sub.recv().await {
+            Some(Event::Data(batch)) => batch.records().for_each(|r| checker.record(&r).unwrap()),
+            event => panic!("unexpected {event:?}"),
+        }
+        ctx.step();
+    }
+}
+
+/// What must be restored after a run that leaves received records uncommitted.
+#[derive(Debug)]
+struct Left {
+    committed: u64,
+    /// Received, but not before the commit.
+    uncommitted: u64,
+}
+
+/// Commits twice: only the first commit is sure to be on disk at the end. Then receives more
+/// without committing, and ends with one record that is not durable.
+fn leave_uncommitted(
+    ctx: &Scenario,
+    cfg: &Config,
+    written: &mut Written,
+    checker: &mut Checker,
+    end: End,
+) -> Left {
+    // all of this takes less than a lap, even with the largest records
+    const STEP: u64 = 4;
+    let (ring, driver) = ctx.open(cfg);
+    assert_eq!(ring.write_pos(), written.end);
+    if let [reader] = &ring.monitor().readers()[..] {
+        assert_eq!(checker.restart(reader.committed), Ok(0));
+    }
+    let rt = runtime();
+    let (sub, left) = rt.block_on(async {
+        let driver = spawn_local(driver.run());
+        let mut sub = subscribe(&ring).await.unwrap();
+
+        append(&ring, written, STEP).await;
+        ring.flush().await.unwrap();
+        receive(ctx, &mut sub, checker, written.next_id).await;
+        let (first, first_id) = (checker.commit(), checker.next_id());
+        sub.commit(first);
+        // a flush without data would return at once, without saving the commit
+        append(&ring, written, 1).await;
+        ring.flush().await.unwrap();
+
+        append(&ring, written, 2 * STEP).await;
+        ring.flush().await.unwrap();
+        receive(ctx, &mut sub, checker, written.next_id - STEP).await;
+        let (second, second_id) = (checker.commit(), checker.next_id());
+        sub.commit(second);
+        receive(ctx, &mut sub, checker, written.next_id).await;
+        let durable = ring.durable_pos();
+        assert_eq!((checker.end(), ring.write_pos()), (durable, durable));
+
+        // it fits in the runway, so this does not flush anything
+        let payload = written.records.payload(written.next_id);
+        let pos = ring.try_append(&payload).unwrap();
+        assert_eq!(ring.durable_pos(), durable);
+        let (committed, committed_id) = match end {
+            End::Shutdown => {
+                let start = Instant::now();
+                ring.shutdown().await.unwrap();
+                assert!(start.elapsed() >= GIVE_UP, "did not wait for the uploader");
+                driver.await.unwrap().unwrap();
+                written.index.record(pos, written.next_id);
+                written.next_id += 1;
+                (second, second_id)
+            }
+            // the last record is lost, so the next run sends it again
+            End::Drop => (first, first_id),
+        };
+        assert!(ring.tail() <= first, "tail passed the commit");
+        let left = Left {
+            committed,
+            uncommitted: checker.next_id() - committed_id,
+        };
+        // kept until after the end, like by an uploader that is still uploading
+        (sub, left)
+    });
+    drop(rt);
+    written.end = ring.durable_pos();
+    written.clean = matches!(end, End::Shutdown);
+    drop(sub);
+    left
+}
+
+/// A run ends while the uploader has records it has not committed. The next one must get all of
+/// them again, from the commit on disk, and no others. Between these runs, the writer laps the
+/// disk, so that they also start from positions after the first lap.
+#[test]
+fn uncommitted_records_come_again() {
+    watchdog::run(|ctx| {
+        for lengths in each_length(SMALL) {
+            let cfg = config(ctx, SMALL);
+            let seed = ctx.seed;
+            let records = Records { seed, lengths };
+            let uploader = slow(16 << 10, Delay::Random(Duration::from_millis(2)));
+            let mut written = Written::new(records, SMALL.segment_size);
+            let mut checker = Checker::new(records, SMALL.segment_size.into(), (0, 0), None);
+            let mut repeated = 0;
+            for end in [End::Shutdown, End::Drop, End::Drop, End::Shutdown] {
+                ctx.stage(format!("{lengths:?}: {end:?} from {}", written.end));
+                let manual = manual_flushes(ctx, SMALL);
+                let left = leave_uncommitted(ctx, &manual, &mut written, &mut checker, end);
+                assert!(left.uncommitted > 0);
+
+                let stop = Stop::Bytes(2 * SMALL.disk_bytes());
+                let uploads;
+                (_, (checker, uploads)) = write_and_consume(
+                    ctx,
+                    &cfg,
+                    &mut written,
+                    stop,
+                    Pace::Free,
+                    |handle, subscribed| uploader.run(ctx, checker, handle, subscribed),
+                );
+                println!("{end:?}: {left:?} {uploads:?}");
+                assert_eq!(
+                    (uploads.restored, uploads.repeated),
+                    (Some(left.committed), left.uncommitted)
+                );
+                repeated += uploads.repeated;
+            }
+            let all = Summary {
+                received: written.next_id,
+                repeated,
+                ..Summary::default()
+            };
+            assert_eq!(checker.finish(written.next_id, &written.index), Ok(all));
+            let verified = verify_disk(ctx, &cfg, &written).unwrap();
+            assert_eq!(verified.readers[0].committed, written.end);
+            std::fs::remove_file(&cfg.path).unwrap();
+        }
+    });
 }

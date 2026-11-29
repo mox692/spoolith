@@ -74,6 +74,17 @@ struct State<'a> {
     stats: Uploads,
 }
 
+/// The options of the uploader's reader.
+pub fn reader_options(visibility: Visibility) -> ReaderOptions {
+    ReaderOptions {
+        kind: ReaderKind::Blocking,
+        visibility,
+        start: StartAt::Committed,
+        name: Some(UPLOADER.into()),
+        ..Default::default()
+    }
+}
+
 impl Uploader {
     /// Receives everything until the ring shuts down, uploading and committing in between. Pass
     /// this to `write_and_consume`. The caller finishes the checker, which needs what was written,
@@ -96,13 +107,7 @@ impl Uploader {
             }
             let sub = handle
                 .subscribe(SubscribeOptions {
-                    reader: ReaderOptions {
-                        kind: ReaderKind::Blocking,
-                        visibility: self.visibility,
-                        start: StartAt::Committed,
-                        name: Some(UPLOADER.into()),
-                        ..Default::default()
-                    },
+                    reader: reader_options(self.visibility),
                     max_batch_bytes: self.max_batch_bytes,
                     capacity: self.capacity,
                     ..Default::default()

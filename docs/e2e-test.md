@@ -344,7 +344,7 @@ disk に書き出す目的は再起動しても続きから処理できること
 | D4 process kill | 下記 | 異常終了の判定基準（§2.1） | P2 |
 | D5 設定を変えて再起動 | M、R、`warm_segments` を世代ごとに変える（S と D は変えられない） | D1 と同じ | P2 |
 
-- D2 では、停止前に永続化されていた commit を、購読し直す前に `monitor().readers()` で確認する。停止前に `CommitHandle` で commit した位置も記録し、復元された値と一致することを確かめる（課題 1 の再発防止）。その commit をヘッダに確実に載せるには、commit の後に 1 件 append してから `flush().await` する（`flush()` は未 flush のデータがないとすぐに返るため）。writer が止まっていて append できない場合は、止まる前に行う。
+- D2 では、停止前に永続化されていた commit を、購読し直す前に `monitor().readers()` で確認する。停止前に `CommitHandle` で commit した位置も記録し、復元された値と一致することを確かめる（課題 1 の再発防止）。その commit をヘッダに確実に載せるには、commit の後に 1 件 append してから `flush().await` する（`flush()` は未 flush のデータがないとすぐに返るため）。writer が止まっていて append できない場合は、止まる前に行う。一周分先で止まっていない場合は、こうして保存した commit の後に、flush せずにもう 1 回 commit してから止める。正常な shutdown なら後の commit、drop なら前の commit が復元される。一周した後からも試す。
 - D3 で購読が切れている間は、writer を止めるものがない。tail が commit を越えるかどうかは、その間に書く量で決める。
 - runtime の drop では、flush thread に渡し済みの処理は最後まで行われるので、process kill と同じではない。D4 では**テストの実行ファイルを子 process としてもう一度起動**する（`std::env::current_exe()` に子 process 用の `#[ignore]` テスト名を渡す。専用の実行ファイルは不要）。子 process は、`flush().await` が成功した id と `Durable` で受信した id を標準出力で伝える。親は不規則なタイミングで SIGKILL し、開き直して、伝えられた id がすべて残っているかを確かめる。process kill では page cache が残るので、電源断のテストにはならない。復旧のロジックは `crash_sim` で確認済みなので、優先度は低い。
 - D4 で producer を再開するときは、開き直して最後に残っている id を調べ、その次から送る。
@@ -579,7 +579,7 @@ e2e の harness は使わず、小さな再現テストを `src/tests/` に置�
 #### T3 の内訳（P0）: D1 / D2
 
 - [x] T3a. D1（正常な再起動）。世代をまたぐ Checker を作る
-- [ ] T3b. D2 のうち、writer が一周分先で止まっていない場合。commit を永続化する手順も確かめる
+- [x] T3b. D2 のうち、writer が一周分先で止まっていない場合。commit を永続化する手順も確かめる
 - [ ] T3c. D2 のうち、writer が一周分先で止まっている場合。再購読が `NotFound` になり、エラーなしで欠損しないことを確かめる（T0a の確認）
 - [ ] T3d. 課題 1 の (b) を採用する場合: 再購読までの間も tail を止める方法を `design.md` で設計してから実装する。T3c の期待値を `NotFound` から欠損なしに変える
 
