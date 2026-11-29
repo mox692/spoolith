@@ -9,6 +9,7 @@ metrics = []
 
 [dependencies]
 crc32c = "0.6"
+crossbeam-queue = "0.3"
 rustix = { version = "1", features = ["fs"] }
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 

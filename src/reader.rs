@@ -259,18 +259,26 @@ impl Reader {
 
     /// Shares the next records with other threads without copying them: records of one segment,
     /// until their payloads add up to at least `max_bytes` (at least one record). Returns
-    /// `Ok(None)` if there is nothing more to read yet.
+    /// `Ok(None)` if there is nothing more to read yet, as in `read_with`.
     ///
-    /// The slice keeps the writer from reusing its memory, even for a lossy reader: see
-    /// `SharedSlice`. Sharing records read from disk is not supported yet: behind the memory
-    /// window, this fails with `NotInMemory` (`read_with` reads them).
+    /// A slice of records in memory keeps the writer from reusing that memory, even for a lossy
+    /// reader: see `SharedSlice`.
     pub fn next_shared(&mut self, max_bytes: usize) -> Result<Option<SharedSlice>, ReadError> {
         self.check_lag()?;
+        let start = self.pos.get();
         let inner = self.inner.clone();
         let core = &inner.core;
-        let mem_low = core.mem_low();
-        if self.pos.get() < mem_low {
-            return Err(ReadError::NotInMemory { mem_low });
+        while self.pos.get() < core.mem_low() {
+            match self.read_cold().map_err(|e| self.lagged_since(start, e))? {
+                Cold::Record { .. } => {
+                    let cold = self.cold.as_ref().expect("reading from disk");
+                    let slice = cold.share(self.pos.get(), max_bytes)?;
+                    self.set_pos(slice.end_pos());
+                    return Ok(Some(slice));
+                }
+                Cold::Moved => {}
+                Cold::Pending => return Ok(None),
+            }
         }
         self.cold = None;
         let end = self.end();

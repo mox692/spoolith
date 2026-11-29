@@ -31,6 +31,7 @@ use crate::io::{ColdReads, IoBackend, Storage};
 use crate::loom::sync::Arc;
 use crate::monitor::RingMonitor;
 use crate::remote::{ControlReceiver, RingHandle, Subscribe, control_channel, serve};
+use crate::shared::BufPool;
 #[cfg(feature = "metrics")]
 use crate::stats::RingStats;
 use crate::stats::Stats;
@@ -193,8 +194,7 @@ pub(crate) struct Inner {
     pub(crate) cold_waiters: WakerList,
     /// Number of readers waiting in `cold_waiters`.
     pub(crate) cold_starved: Cell<u32>,
-    /// Segment-sized buffers for reading from disk, reused.
-    pub(crate) cold_bufs: RefCell<Vec<Box<[u8]>>>,
+    pub(crate) cold_bufs: Arc<BufPool>,
     stats: Stats,
 }
 
@@ -225,6 +225,10 @@ impl Ring {
         let backend = ThreadBackend::spawn(storage, core.memory().clone())?;
         let durable = core.durable();
         let commits = commit_slots(&core);
+        let cold_bufs = Arc::new(BufPool::new(
+            core.geometry().seg_size() as usize,
+            cfg.cold_max_inflight as usize,
+        ));
         let (control_tx, control) = control_channel();
         let inner = Rc::new(Inner {
             core,
@@ -254,7 +258,7 @@ impl Ring {
             cold_inflight: Cell::new(0),
             cold_waiters: WakerList::default(),
             cold_starved: Cell::new(0),
-            cold_bufs: RefCell::new(Vec::new()),
+            cold_bufs,
             stats: Stats::new(),
         });
         Ok((

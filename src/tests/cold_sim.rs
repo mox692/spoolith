@@ -216,7 +216,11 @@ impl Sim {
                 self.slices.push((slice, records));
             }
             Ok(None) => {}
-            Err(ReadError::NotInMemory { mem_low }) => assert!(before < mem_low),
+            // injected. The reader may have stepped over a segment-end marker first
+            Err(ReadError::Io { .. }) => {
+                let pos = self.reader.position();
+                assert!(pos == before || pos.is_multiple_of(self.cfg.segment_size as u64));
+            }
             Err(ReadError::Lagged { skipped_bytes }) => {
                 assert_eq!(self.kind, ReaderKind::Lossy, "a blocking reader lagged");
                 assert_eq!(self.reader.position(), self.lag_target());
