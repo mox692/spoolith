@@ -7,17 +7,17 @@ GitHub Actions を前提とする。目的は「通常のテストを毎 PR で�
 | 項目 | 現状 | CI への影響 |
 |---|---|---|
 | unsafe | `src/memory.rs`（`alloc_zeroed` / raw ptr / `write_volatile` / `slice_mut`）、`core.rs` `recovery.rs` `io/mod.rs` の呼び出し側 | Miri / ASan の主対象 |
-| スレッド | `ThreadBackend`（`std::thread` + `mpsc`）が ring メモリを writer と共有（設計 §7.4） | ASan / TSan / loom の対象 |
-| atomic | **現時点のコードには無い**（`Cell` / `RefCell` / `Rc` 中心）。設計 §10 の `AtomicU64::fetch_max`、lease `AtomicU32` は未実装 | loom は実装後に有効化（§3.4） |
+| スレッド | flush thread（`ThreadBackend`）が ring メモリを writer と共有する（設計 §7.4）。cold read 用の thread（`ReadThreads`）は、バッファを move で受け渡す。`CommitHandle` / `RingMonitor` / `RingHandle` / `Subscription` は他 thread から使われる | Miri / TSan の対象（ASan はメモリ安全性だけで、データ競合は検出しない） |
+| atomic | commit の通知（`src/commit.rs` の `committed` / `handles` / `armed`）と、観測用の mirror（`src/monitor.rs`、Relaxed）。lease の `AtomicU32` は未実装（設計 §16.2 の 6a） | commit の通知は loom で検査している。lease も対象にする（6b）。mirror は対象外（§2.7） |
 | I/O | `rustix` で pwrite / fdatasync、`tempfile` を使う file backend テスト | Miri は isolation 無効化が必要 |
-| 既存テスト | unit（`src/**` の `#[cfg(test)]`、`src/tests/*`）、integration（`tests/local_runtime.rs`）、proptest（`crash_sim`）、`examples/` | そのまま流用 |
+| 既存テスト | unit（`src/**` の `#[cfg(test)]`、`src/tests/*`）、integration（`tests/local_runtime.rs`）、proptest（`crash_sim`、`cold_sim`）、`examples/` | そのまま流用 |
 
 ## 2. 実施できるテストの列挙
 
 ### 2.1 Unit test
-- 対象: `frame` / `header` / `pos` / `memory` の純粋ロジック、`src/tests/{core_basic,ring,file_backend,crash_sim}.rs`。
+- 対象: `frame` / `header` / `pos` / `memory` の純粋ロジックと、`src/tests/` のテスト。
 - コマンド: `cargo test --lib`
-- 備考: SimBackend（`io/sim.rs`）を使うので I/O なしで決定的。
+- 備考: 多くは `SimDisk` / `SimStorage`（`io/sim.rs`）を使い、実ファイルに触らない。`SimRing` を使うテストは flush も同じ thread で行うので決定的。`Ring` を使うテストは実際の I/O thread が動くので、thread のタイミングに依存しないように書く。cold read の完了順は `HeldReads` で制御できる。`file_backend` は実ファイルを使う。
 
 ### 2.2 Integration test
 - 対象: `tests/local_runtime.rs`（tokio current-thread + LocalSet 上の実利用）、`examples/local_runtime.rs` のビルド確認。
@@ -25,26 +25,29 @@ GitHub Actions を前提とする。目的は「通常のテストを毎 PR で�
 - 備考: 実ファイル（tempfile）と実スレッドを使う。OS 差（Linux / macOS）を見るため matrix に両方入れる。
 
 ### 2.3 Property test（proptest）
-- 対象: `crash_sim`（任意の位置でクラッシュさせ、復旧後の整合性を検査）。
-- 通常 CI: 既定 256 ケース。nightly: `PROPTEST_CASES=4096`。
-- `proptest-regressions/` はコミット済みなので、常に再生される。失敗時は seed を artifact にアップロードする。
+- 対象:
+  - `crash_sim`: 任意の位置でクラッシュや I/O エラーを起こし、復旧後の整合性を検査する。
+  - `cold_sim`: writer がディスクを周回する間の cold read を検査する（完了の順序、I/O エラー、クラッシュを混ぜる）。
+- 通常 CI: 既定 256 ケース。nightly（未導入）: `PROPTEST_CASES=4096`。環境変数は、コードで指定したケース数より優先される。
+- `proptest-regressions/` はコミット済みなので、常に再生される（Miri では読まない）。失敗時に seed を artifact にアップロードする処理は未導入。
 
 ### 2.4 Doc test / lint / build
 - `cargo test --doc`、`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`
 - `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`
-- MSRV 確認（edition 2024 なので Rust 1.85 以上）: `cargo +1.85 check`
+- ライブラリ単体のビルド（未導入）: `cargo build --lib`。`--all-targets` は dev-dependencies の feature も有効にするので、依存の feature の不足を見逃す（tokio の `rt` で実際に起きた）。
+- MSRV 確認（未導入）: MSRV はまだ決めていない。edition 2024 なので、少なくとも Rust 1.85 以上
 
 ### 2.5 Miri
 - 目的: `RingMemory` の raw ptr 操作の UB 検出（範囲外、alias 違反、未初期化読み、`&mut` の重なり）。`slice_mut` が `&self` から `&mut [u8]` を返すため、Stacked/Tree Borrows 上の検査価値が高い。
 - コマンド: `cargo +nightly miri test --lib`（`MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-strict-provenance"`）
 - 注意:
   - file backend / `tempfile` / `rustix` は isolation 無効化が必要。それでも通らないテスト（O_DIRECT 系など将来分）は `#[cfg_attr(miri, ignore)]`。
-  - proptest は遅いので `PROPTEST_CASES=16`、`failure_persistence` は miri 時 off（`cfg!(miri)` で `ProptestConfig` を切替）。
-  - `ThreadBackend` の実スレッドも Miri は実行できる。データ競合検出も効く。
-  - 追加で `-Zmiri-many-seeds=0..16` を nightly ジョブで回し、スレッドスケジュール差を見る。
-  - Tree Borrows でも確認する（`-Zmiri-tree-borrows`）。両方で通ることを目標にする。
+  - proptest は遅いので、CI では `PROPTEST_CASES=10` にする。操作の数を減らし、`failure_persistence` を off にするのは `cfg!(miri)` で切り替える。
+  - flush thread や read thread などの実スレッドも Miri は実行できる。データ競合検出も効く。
+  - （未導入）`-Zmiri-many-seeds=0..16` を nightly ジョブで回し、スレッドスケジュール差を見る。1 つの seed では見つからない競合がある（cold read のテストと graceful shutdown で実際に起きた）。
+  - （未導入）Tree Borrows でも確認する（`-Zmiri-tree-borrows`）。両方で通ることを目標にする。
 
-### 2.6 AddressSanitizer（+ LeakSanitizer）
+### 2.6 AddressSanitizer（+ LeakSanitizer、未導入）
 - 目的: heap の buffer overflow / use-after-free / double free / leak。Miri が遅くて回せない大きめのシナリオ（実サイズの ring、長い crash_sim）を対象にする。Miri が通せない FFI/syscall 経由の経路も見られる。
 - コマンド:
   ```
@@ -55,106 +58,68 @@ GitHub Actions を前提とする。目的は「通常のテストを毎 PR で�
 - 備考: ring は `alloc_zeroed` の生 alloc なので、ASan は境界に redzone を置いて off-by-one を拾える。
 
 ### 2.7 loom
-- 目的: lock-free 部分のメモリ順序・interleaving の網羅検査。対象は設計 §10 の以下:
-  - reader committed の `fetch_max`（任意 thread）→ ring thread の Acquire load
-  - lease の `AtomicU32` の加減算と `AtomicWaker`
-  - 観測用 mirror の Release store
-  - flush job の送信 → 完了通知による happens-before（ring メモリの貸し出し）
-- **現状は atomic が存在しないため、実装が入った段階で有効化する**（それまで job は置かない）。
-- 導入方針:
-  - `[target.'cfg(loom)'.dependencies] loom = "0.7"`
-  - atomic / `Arc` / `thread` を `src/sync.rs` の薄い shim 経由にし、`cfg(loom)` で `loom::sync` に切替。
-  - テストは `src/tests/loom_*.rs` に `#[cfg(loom)]` で置き、`loom::model(|| { ... })` で書く。
-  - `RUSTFLAGS="--cfg loom" cargo test --lib --release loom_ -- --test-threads=1`、`LOOM_MAX_PREEMPTIONS=3` で状態爆発を制限。
-- 制約: `--cfg loom` は依存の tokio にも効く（tokio も `cfg(loom)` を持つ）。tokio を巻き込まないよう、loom テストでは tokio 型を使わず、shim 層で完結するコア部分（atomic プロトコル）だけを対象にする。ring メモリの貸し出しは loom の `UnsafeCell` で模す。
 
-### 2.8 追加で有効なもの（要望外だが提案）
+- 目的: 自前の atomic で組んだ protocol について、メモリ順序と interleaving を網羅的に検査する。
+- 設計 §16.2 の L1 で、commit 通知の検証と同時に導入した。
+
+| 対象 | 時期 | 確かめること |
+|---|---|---|
+| commit の通知（`armed` / `committed` / `handles`） | 導入済み（L1） | driver が commit や最後の handle の drop を取りこぼさないこと。`commits_settled()` の後の `refresh_commits()` が、最後の commit を読むこと（設計 §9.8） |
+| lease | 6b | writer の wake を取りこぼさないこと。consumer の読み取りが writer の上書きより先に終わること |
+| cold read のバッファ pool | 6c | 空き待ちの通知などを自作した場合だけ。`ArrayQueue` をそのまま使うなら対象外 |
+
+- 対象外:
+  - 観測用の mirror: Relaxed で、値どうしの整合性を保証しない。
+  - flush のメモリ貸し出し、read thread、remote の channel: 同期を std / tokio に任せている。loom では channel もモデルに置き換わるので、実物のコードを Miri / TSan で動かす。
+  - `WakerList` と driver の `kick`: ring thread 内だけで使う。
+- 構成:
+  - loom は `[target.'cfg(loom)'.dev-dependencies]` に置く。`cfg(loom)` は `Cargo.toml` の `[lints.rust]` で `unexpected_cfgs` に登録している。
+  - `src/loom/` が、通常は std の型を、`cfg(all(test, loom))` のときは loom の型を export する。他 thread と共有する atomic と `Arc` などは、`crate::loom::sync` から使う。
+  - std のまま使う例外: `Inner::failure` の `Arc`（loom の `Arc` は `Error` を実装しない）、I/O thread の `Mutex` と channel（loom の対象外）。
+  - テストは `src/tests/loom_*.rs` に `#[cfg(loom)]` で置き、`loom::model(|| { ... })` で書く。テスト名は `loom_` で始める。
+- 実行: `RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 cargo test --lib --release --target-dir target/loom loom_`
+  - loom の型は `loom::model` の外では使えないので、`loom_` で絞り、通常のテストは一緒に実行しない。
+  - `--target-dir` は、通常のビルドのキャッシュと分けるため（省略できる）。
+  - `LOOM_MAX_PREEMPTIONS` は状態爆発を抑えるための上限で、それを超える回数の preemption を含む interleaving は検査されない。3 なら 4 件で約 1 秒。上限なしでは、2 thread のテスト 2 件はすぐ終わるが、3 thread のテストは、1 件が約 110 秒かかり、もう 1 件は終わる前に打ち切った。
+  - deadlock を検出すると、loom の後始末の途中で process が abort することがある。その場合は残りのテストが実行されないので、1 件ずつ実行して確かめる。
+- 制約: `Notify` などの tokio の型は、loom のテストで直接使わない。
+  - `--cfg loom` は依存の tokio にも効く。ただし、tokio が loom の型に切り替わるのは tokio 自身のテストだけ（`cfg(all(test, loom))`）で、依存として使うと std の型のままになる（tokio 1.54.1 で確認）。そのため、loom は `Notify` の内部を追跡できない。
+  - `src/loom/mocked.rs` の `Notify` は、待つ前に来た通知を 1 つ残す（permit）モデル。待てる task は 1 つだけ。tokio の `Notify` 自体は検証の対象外。
+  - 6b では、ring メモリへのアクセスを loom の `UnsafeCell` で模す。
+
+### 2.8 追加で有効なもの（提案、すべて未導入）
 | 種別 | 内容 | 頻度 |
 |---|---|---|
-| ThreadSanitizer | `-Zsanitizer=thread -Zbuild-std`、ThreadBackend と writer の race 検出。atomic 導入後は特に有効 | nightly |
+| ThreadSanitizer | `-Zsanitizer=thread -Zbuild-std`、実スレッドでの data race 検出（flush thread と writer、commit。6a の後は `SharedSlice` と writer も） | nightly |
 | MSan | 未初期化読み。`-Zbuild-std` が必要で運用コスト大 → 当面見送り | - |
 | cargo-fuzz | frame / header / recovery の decode にランダム入力（破損ファイルからの復旧が落ちないこと） | nightly（短時間） |
 | cargo-deny / audit | 依存の脆弱性・ライセンス | 週次 |
 | Coverage | `cargo llvm-cov`、Codecov にアップロード | PR |
-| Bench | 命令数での回帰検知（PR）、固定マシンでの定期計測。詳細は `docs/benchmark.md` | PR / 日次 |
+| Bench | `benches/throughput.rs` は手動で実行できる。CI での回帰検知は未導入（専用 runner 以外では参考値） | 手動 |
 
 ## 3. ワークフロー設計
 
 ### 3.1 トリガ別の構成
 
-| ワークフロー | トリガ | 内容 | 目標時間 |
+| ワークフロー | トリガ | 内容 | 状態 |
 |---|---|---|---|
-| `ci.yml` | PR / push to master | fmt, clippy, unit, integration, doc, examples（Linux + macOS matrix, stable） | < 5 分 |
-| `ci.yml` (miri) | PR / push | `miri` ジョブ（proptest 縮小、single seed） | < 10 分 |
-| `ci.yml` (asan) | PR / push | ASan ジョブ（Linux のみ） | < 8 分 |
-| `nightly.yml` | cron 毎日 + 手動 | Miri many-seeds / Tree Borrows、proptest 4096 ケース、TSan、fuzz 5 分、loom（有効化後） | < 60 分 |
-| `audit.yml` | cron 週次 | cargo-deny / audit | 数分 |
+| `ci.yml` | PR / push to master | `lint`: fmt、clippy、doc | 導入済み |
+| `ci.yml` | PR / push to master | `unit-tests`: unit、doc test。`integration-tests`: integration、examples のビルド（どちらも Linux + macOS、stable） | 導入済み |
+| `ci.yml` | PR / push to master | `miri-unit-tests`、`miri-integration-tests`（proptest 縮小、single seed）。unit は 12〜14 分かかる | 導入済み |
+| `ci.yml` | PR / push to master | ライブラリ単体のビルド、MSRV、ASan（Linux のみ） | 未導入 |
+| `ci.yml` | PR / push to master | `loom`（`LOOM_MAX_PREEMPTIONS=3`） | 導入済み |
+| `nightly.yml` | cron 毎日 + 手動 | Miri many-seeds / Tree Borrows、proptest 4096 ケース、TSan、fuzz 5 分 | 未導入 |
+| `audit.yml` | cron 週次 | cargo-deny / audit | 未導入 |
 
-loom は状態爆発の可能性があるため、まず nightly に置き、所要時間が短ければ PR に昇格する。
+loom は、preemption の上限を 3 にすれば短時間で終わるので、PR ごとに回す。6b などでテストが増えて長くなったら、上限を上げた検査とあわせて `nightly.yml` への移動を検討する。
 
-### 3.2 `ci.yml` の骨子
+### 3.2 `ci.yml`
+
+導入済みのジョブの定義は `.github/workflows/ci.yml` を参照する（二重管理を避けるため、ここには書かない）。
+
+未導入の ASan ジョブの骨子:
 
 ```yaml
-name: ci
-on:
-  pull_request:
-  push:
-    branches: [master]
-
-env:
-  CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
-
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
-jobs:
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with: { components: "rustfmt, clippy" }
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
-
-  test:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --lib
-      - run: cargo test --test local_runtime
-      - run: cargo test --doc
-      - run: cargo build --examples
-
-  msrv:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85
-      - run: cargo check --all-targets
-
-  miri:
-    runs-on: ubuntu-latest
-    env:
-      MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-strict-provenance
-      PROPTEST_CASES: "16"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        with: { components: miri }
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo miri setup
-      - run: cargo miri test --lib
-
   asan:
     runs-on: ubuntu-latest
     env:
@@ -167,30 +132,29 @@ jobs:
       - run: cargo test --lib --tests --target x86_64-unknown-linux-gnu
 ```
 
-注意: ジョブ全体の `RUSTFLAGS: -D warnings` は nightly ジョブでは外す（nightly 側の新 lint で落ちるため）。上の `asan` は job レベル env で上書きしているので該当する。
+注意: ワークフロー全体の `RUSTFLAGS: -D warnings` は、nightly toolchain を使うジョブでは上書きする（nightly の新しい lint で落ちるため）。Miri のジョブは空にしている。loom のジョブも `RUSTFLAGS` を上書きするので、`--cfg loom` と一緒に `-D warnings` も指定している。
 
-### 3.3 `nightly.yml` の骨子
+### 3.3 `nightly.yml` の骨子（未導入）
 - `miri-seeds`: `MIRIFLAGS="... -Zmiri-many-seeds=0..32"` と、`-Zmiri-tree-borrows` の 2 系統を matrix で。
-- `proptest-long`: `PROPTEST_CASES=4096 cargo test --release crash_sim`。失敗時は `proptest-regressions/` と出力を artifact 化し、再現用に PR を作る運用とする。
+- `proptest-long`: `PROPTEST_CASES=4096 cargo test --release --lib _sim`（`crash_sim` と `cold_sim`）。失敗時は `proptest-regressions/` と出力を artifact 化し、再現用に PR を作る運用とする。
 - `tsan`: `RUSTFLAGS="-Zsanitizer=thread" cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --lib`
 - `fuzz`: `cargo fuzz run <target> -- -max_total_time=300`（fuzz target は別途追加）。corpus は cache。
-- `loom`: 有効化後に追加。
+- `loom`: 必要になったら、`LOOM_MAX_PREEMPTIONS` を上げたジョブを追加する（§3.1）。
 
 ### 3.4 段階的な導入順
-1. **Phase 1**: `lint` / `test`（matrix）/ `msrv`。まず緑にする。
-2. **Phase 2**: `miri` / `asan`。通らないテストの `cfg(miri)` 対応を同時に入れる。
-3. **Phase 3**: `nightly.yml`（long proptest / many-seeds / TSan）。
-4. **Phase 4**: commit / lease の atomic 実装と同時に `src/sync.rs` shim と loom テストを導入。
-5. **Phase 5**: coverage、cargo-deny、fuzz。
+1. **Phase 1**（MSRV 以外は完了）: `lint` / unit・integration テスト（matrix）/ MSRV。
+2. **Phase 2**（Miri は完了、ASan は未導入）: Miri / ASan。
+3. **Phase 3**（未着手）: `nightly.yml`（long proptest / many-seeds / TSan）。
+4. **Phase 4**（完了。設計 §16.2 の L1）: `src/loom/`、loom のテスト、CI のジョブを導入し、commit 通知を検証した。lease のテストは 6b で追加する。
+5. **Phase 5**（未着手）: coverage、cargo-deny、fuzz。
 
-## 4. 運用ルール
-- `master` は required checks（`lint` / `test` / `miri` / `asan`）を通らないとマージ不可。nightly の失敗は issue を自動起票して追う。
+## 4. 運用ルール（方針）
+- PR は `ci.yml` のすべてのジョブが通ってからマージする。`nightly.yml` を導入したら、その失敗は issue を自動起票して追う。
 - Miri / ASan / loom で見つかった問題は、再現するテストを `src/tests/` に追加して修正する。
 - `unsafe` を増やす PR は、Miri で通るテストを同時に追加することをレビュー基準にする。
-- nightly toolchain は日付固定（`nightly-YYYY-MM-DD`）にして、定期的に手動更新する。Miri/sanitizer の破壊的変更で CI が突然壊れるのを避けるため。
+- （未導入。今は最新の `nightly` を使っている）nightly toolchain は日付固定（`nightly-YYYY-MM-DD`）にして、定期的に手動更新する。Miri/sanitizer の破壊的変更で CI が突然壊れるのを避けるため。
 
 ## 5. 未確定事項
 - Linux のみで十分か（macOS は ASan/Miri を回さない前提）。
 - fuzz / TSan を導入するか。
-- Phase 4 の shim 方針（自前 `sync.rs` か、`loom` を直接 `cfg` で切替か）。
 - 今後 io_uring / O_DIRECT バックエンド（設計 §12）が入ると、kernel 要件のため専用 runner が必要になる可能性。
