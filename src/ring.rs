@@ -105,6 +105,7 @@ pub enum ReadError {
     /// A `Reader` fell behind the memory window and skipped to `mem_low`.
     Lagged { skipped_bytes: u64 },
     /// The ring is closed (or failed) and a `Reader` has read every record it will ever see.
+    /// Records only on disk cannot be read once the ring stops being open.
     Closed,
     /// Reading from disk failed.
     Io { kind: io::ErrorKind },
@@ -168,8 +169,9 @@ pub(crate) struct Inner {
     pub(crate) commits: RefCell<Vec<CommitSlot>>,
     pub(crate) commit_wake: Arc<CommitWake>,
     control: mpsc::UnboundedSender<Subscribe>,
-    /// Kept until every reader is gone, so that readers can read from disk after the ring closed.
-    pub(crate) cold_reads: Box<dyn ColdReads>,
+    /// Closed (joined) when the driver exits; reading from disk stops when the ring stops being
+    /// open, and the reads requested before finish first.
+    pub(crate) cold_reads: RefCell<Option<Box<dyn ColdReads>>>,
     pub(crate) cold_readahead: u32,
     pub(crate) cold_max_inflight: u32,
     /// Reads from disk in flight (or completed but not yet parsed), over all readers.
@@ -229,7 +231,7 @@ impl Ring {
             commits: RefCell::new(commits),
             control: control_tx,
             commit_wake: Arc::default(),
-            cold_reads,
+            cold_reads: RefCell::new(Some(cold_reads)),
             cold_readahead: cfg.cold_readahead,
             cold_max_inflight: cfg.cold_max_inflight,
             cold_inflight: Cell::new(0),
@@ -642,6 +644,8 @@ impl Inner {
         self.state.set(State::Closed);
         // no flush is in flight, so the I/O thread exits right away
         drop(self.backend.take());
+        // the read threads finish the reads in their queue before they exit
+        drop(self.cold_reads.take());
         self.wake_state_change();
     }
 
@@ -649,6 +653,7 @@ impl Inner {
         self.failure.replace(Some(Arc::new(err)));
         self.state.set(State::Failed);
         self.refresh_blocked();
+        drop(self.cold_reads.take());
         self.wake_state_change();
     }
 
@@ -661,6 +666,7 @@ impl Inner {
     fn wake_state_change(&self) {
         self.waiters.wake_all();
         self.append_waiters.wake_all();
+        self.cold_waiters.wake_all();
     }
 
     /// Appends are accepted, so the write position may still advance.

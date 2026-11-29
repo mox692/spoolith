@@ -68,7 +68,7 @@ pub struct ReaderOptions {
 /// A cursor over the records of a ring, used on the ring thread. !Send.
 ///
 /// See `ReaderKind` for how it interacts with the writer. A reader does not keep the ring open,
-/// and still works after the ring is closed.
+/// and still reads the memory window after the ring is closed; reading from disk stops then.
 pub struct Reader {
     inner: Rc<Inner>,
     /// Shared with the writer for a blocking reader.
@@ -228,13 +228,13 @@ impl Reader {
     /// Waits until there may be something to read: a record, or a `Lagged` error. It can resolve
     /// with nothing to read (`read_with` then returns `Ok(None)`), for example when the writer
     /// moved to the next segment. Returns `Err(Closed)` once every record has been read and no
-    /// more will come.
+    /// more will come, or once the ring has stopped being open while the reader is behind the
+    /// memory window.
     pub async fn ready(&mut self) -> Result<(), ReadError> {
         let (pos, visibility) = (self.pos.get(), self.visibility);
         if self.is_cold(pos) {
             let cold = self.cold_cursor();
-            poll_fn(|cx| cold.poll_ready(pos, cx)).await;
-            return Ok(());
+            return poll_fn(|cx| cold.poll_ready(pos, cx)).await;
         }
         let ready = move |inner: &Inner| {
             let core = &inner.core;
