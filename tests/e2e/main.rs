@@ -5,3 +5,4 @@
 #![cfg(not(miri))]
 
 mod harness;
+mod persist;

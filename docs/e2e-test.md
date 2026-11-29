@@ -561,7 +561,7 @@ e2e の harness は使わず、小さな再現テストを `src/tests/` に置�
 
 - [x] T1a. レコードの生成と検査、Checker、SegmentIndex。Checker が壊れた入力を必ず検出するテストも書く（§2.2、§2.3）
 - [x] T1b. producer、ring thread、`verify_disk`、進捗の監視、seed と config の表示、失敗時の ring ファイルの保存（§2.4、§2.6）
-- [ ] T1c. A1 と A2。A1 は 5 つの構成すべて、A2 は `small` / `odd` / `medium` で行う。周回数の検査も入れる（§3 A）
+- [x] T1c. A1 と A2。A1 は 5 つの構成すべて、A2 は `small` / `odd` / `medium` で行う。周回数の検査も入れる（§3 A）
 - [ ] T1d. PR の CI に `cargo test --test e2e` を追加する（Miri からの除外は、ファイルを追加した時点で必要なので T1a で入れた）。A を入れた時点の実行時間を Linux / macOS で測り、1 回の量を決める（§6）
 - [ ] T1e. flush の設定、`SyncMode::Data`、`PerRecord` を変えた A（§4.2）
 

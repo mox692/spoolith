@@ -21,12 +21,44 @@ pub struct Shape {
     pub runway_segments: u32,
 }
 
+/// The smallest ring there can be. The writer waits for a flush at every segment.
+pub const TINY: Shape = Shape {
+    segment_size: 4 << 10,
+    memory_segments: 2,
+    disk_segments: 3,
+    runway_segments: 1,
+};
+
 /// Laps hundreds of times within a second.
 pub const SMALL: Shape = Shape {
     segment_size: 4 << 10,
     memory_segments: 4,
     disk_segments: 16,
     runway_segments: 2,
+};
+
+/// The largest runway for its memory. The disk is not a multiple of the memory, so the two wrap
+/// at different places.
+pub const ODD: Shape = Shape {
+    segment_size: 4 << 10,
+    memory_segments: 8,
+    disk_segments: 21,
+    runway_segments: 7,
+};
+
+pub const MEDIUM: Shape = Shape {
+    segment_size: 64 << 10,
+    memory_segments: 16,
+    disk_segments: 64,
+    runway_segments: 4,
+};
+
+/// The default segment size.
+pub const LARGE: Shape = Shape {
+    segment_size: 1 << 20,
+    memory_segments: 16,
+    disk_segments: 64,
+    runway_segments: 8,
 };
 
 impl Shape {
@@ -46,6 +78,16 @@ impl Shape {
 
     pub fn disk_bytes(&self) -> u64 {
         u64::from(self.segment_size) * u64::from(self.disk_segments)
+    }
+
+    /// Segments that stay readable behind the one being written.
+    pub fn history_segments(&self) -> u64 {
+        u64::from(self.disk_segments - 1 - self.runway_segments)
+    }
+
+    /// The longest payload, as `Ring::max_payload`.
+    pub fn max_payload(&self) -> usize {
+        self.segment_size as usize - 8
     }
 }
 
