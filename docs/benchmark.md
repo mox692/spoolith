@@ -166,7 +166,7 @@ scripts/bench/
   run.sh               # 固定マシン用: 環境チェック → 実行 → JSON 生成
   compare.py           # 2 つの JSON の比較（A/B、前回比）
   nightly.sh           # 方式 B の定期実行の入口（§5.4）
-  publish.sh           # 結果用リポジトリへ push（§5.4）
+  publish.sh           # 結果を gh-pages ブランチへ push（§5.4）
   fingerprint.sh       # マシンのハードウェア fingerprint（§5.2）
 ```
 
@@ -186,7 +186,7 @@ cargo bench --bench scenarios -- \
 
 ### 3.3 出力形式
 
-1 回の実行で 1 つの JSON。生データとしてそのまま結果用リポジトリに置き、可視化ページ（§5.3）はこれを直接読む。
+1 回の実行で 1 つの JSON。生データとしてそのまま gh-pages ブランチに置き（§5.2）、可視化ページ（§5.3）はこれを直接読む。
 
 ```json
 {
@@ -279,7 +279,7 @@ instruction count の対象（`benches/instructions.rs`）:
 |---|---|---|---|---|
 | **L1** | GitHub-hosted（ubuntu） | PR / push to master | instruction count（§4.2） | base 比 +3 % 超で fail（閾値は運用しながら調整） |
 | **L2** | GitHub-hosted（ubuntu） | PR（`bench` label が付いたとき）/ 手動 | T を `sync=none`、tmpfs、`--quick` で base と head を交互に 5 回ずつ。比と cpu_ns_per_append を PR にコメント | 判定しない（参考値） |
-| **L3** | 固定マシン | 毎日（master に新しい commit があるとき）/ 手動 | T / R / F / M / O / D を本番相当の設定と実ディスクで。週 1 回 S | 前回比・移動中央値比で警告（fail にはしない）、結果用リポジトリに記録（§5.2） |
+| **L3** | 固定マシン | 毎日（master に新しい commit があるとき）/ 手動 | T / R / F / M / O / D を本番相当の設定と実ディスクで。週 1 回 S | 前回比・移動中央値比で警告（fail にはしない）、gh-pages ブランチに記録（§5.2） |
 
 L1 と L2 は「この PR で遅くなったか」を見る。L3 は「傾向」と「I/O を含めた実際の性能」を見る。**時系列のグラフに載せるのは L3 と L1（命令数）だけ**にする。L2 は runner が毎回違うので時系列にしない。
 
@@ -293,22 +293,30 @@ L1 と L2 は「この PR で遅くなったか」を見る。L3 は「傾向」
 
 | 方式 | 長所 | 短所 |
 |---|---|---|
-| **B. cron + script**（固定マシンの systemd timer / cron が `scripts/bench/run.sh` と `publish.sh` を叩き、結果用リポジトリに push） | GitHub 側に runner を登録しない。準備が軽い。オフラインのマシンでも、後でまとめて push できる。マシンを足すのも設定ファイル 1 つで済む | 認証情報（deploy key）をマシンに置く。失敗の通知、任意 ref の計測、ログの保存を自前で用意する |
+| **B. cron + script**（固定マシンの systemd timer / cron が `scripts/bench/run.sh` と `publish.sh` を叩き、gh-pages ブランチに push） | GitHub 側に runner を登録しない。準備が軽い。オフラインのマシンでも、後でまとめて push できる。マシンを足すのも設定ファイル 1 つで済む | 認証情報（deploy key）をマシンに置く（権限は ruleset で絞る、§5.2）。失敗の通知、任意 ref の計測、ログの保存を自前で用意する |
 | **A. self-hosted runner**（固定マシンを GitHub Actions の runner として登録し、`schedule` で起動） | 認証、ログ、手動実行（`workflow_dispatch`）、artifact を Actions がまとめて扱う | runner の登録と保守が要る。**公開リポジトリなので fork からの PR で任意コードが走る危険がある**（§5.6 の対策が必須） |
 
-**まず B で始める**。結果の形式（§3.3）と結果用リポジトリの配置（§5.2）は A でも同じにしておき、必要になったら A に移れるようにする。
+**まず B で始める**。結果の形式（§3.3）と gh-pages 上の配置（§5.2）は A でも同じにしておき、必要になったら A に移れるようにする。
 
-### 5.2 結果用リポジトリとマシンの識別
+### 5.2 結果の置き場所とマシンの識別
 
-結果は spoolith 本体とは**別のリポジトリ（例: `spoolith-bench`）**に置き、その main ブランチをそのまま GitHub Pages で公開する。
+L1 と L3 の結果は、どちらも **spoolith 本体の `gh-pages` ブランチ**に置き、そのブランチを GitHub Pages（`https://mox692.github.io/spoolith/`）で公開する。置き場所とサイトが 1 つなので、結果がどこにあるか迷わない。
 
-- 書き込み用の deploy key はリポジトリ全体への書き込み権を持つので、本体と分ければ、固定マシンに置く鍵の権限を結果用リポジトリに閉じ込められる。
-- 固定マシンは spoolith 本体を公開 URL から clone するだけで、本体への書き込み権は要らない。
+- `gh-pages` は master と履歴を共有しない orphan ブランチにする（`git switch --orphan gh-pages`）。結果の commit は master の履歴に混ざらない。
+- **L1**（GitHub-hosted）は Actions が発行する `GITHUB_TOKEN` で書く。鍵や token をどこにも置かない。fork からの PR では token が読み取り専用になり、記録するのも master への push のときだけなので（§5.7）、外部の PR から結果は書けない。
+- **L3**（方式 B）は固定マシンに **deploy key**（書き込み可）を置く。固定マシンは master を公開 URL から読むだけで、push 先は `gh-pages` だけ。
+- deploy key はリポジトリ全体への書き込み権を持つので、**repository ruleset で鍵の権限を絞る**:
+  - **master**: PR を必須にし、force push と削除を禁止する。bypass は管理者だけにし、deploy key は bypass に入れない。固定マシンの鍵が漏れても master は書き換えられない。
+  - **gh-pages**: force push と削除を禁止する（通常の push は許す）。結果の履歴を消されないようにするため。
+  - 鍵が漏れた場合に起きうるのは、gh-pages への不正な追記と、保護していないブランチへの push まで。気になるなら、gh-pages 以外の全ブランチの作成・更新を制限する ruleset を足す（bypass は管理者のみ）。
+  - deploy key が ruleset の対象になること（bypass の一覧に deploy key を入れなければ制限されること）は、設定するときに GitHub の現在の仕様で確認する。
+- L1 と L3 は別のディレクトリにしか書かないので、同時に push しても競合するのは push の順番だけ（§5.4 の rebase で解決できる）。
 
-配置。**各マシンは `machines/<id>/` の下にだけ書く**:
+`gh-pages` の配置。**各マシンは `machines/<id>/` の下にだけ書く**:
 
 ```
-spoolith-bench/
+gh-pages ブランチ/
+  .nojekyll                          # Jekyll の処理を止め、ファイルをそのまま公開する
   index.html  app.js                 # 可視化ページ（§5.3、ビルド不要の静的ファイル）
   machines.json                      # 登録済みのマシン一覧 [{ "id", "label", "registered" }]
   machines/
@@ -330,7 +338,7 @@ spoolith-bench/
   # /etc/spoolith-bench/machine.env
   BENCH_MACHINE_ID=nvme-01
   BENCH_MACHINE_LABEL="Ryzen 9 7950X / Samsung 990 PRO / ext4"
-  BENCH_RESULTS_REPO=git@github.com:mox692/spoolith-bench.git
+  BENCH_PUSH_URL=git@github.com:mox692/spoolith.git   # deploy key で push する先（gh-pages だけ）
   BENCH_DIR=/mnt/bench
   ```
 
@@ -373,19 +381,19 @@ ExecStart=/home/bench/spoolith/scripts/bench/nightly.sh
 1. spoolith を `git fetch` し、`origin/master` の sha が `runs.json` に既にあれば終了する（同じ commit を二度測らない）。
 2. ベンチ用の worktree をその sha に合わせ、`run.sh` を実行する（§6 の環境チェック込み）。
 3. `compare.py` で、同じマシンの直近の run と比べて `alerts` を作る（§7）。
-4. `publish.sh` で結果用リポジトリに push する。
+4. `publish.sh` で gh-pages ブランチに push する。
 5. 失敗したら、それも `status.json` に書いて push する。
 
 ```sh
 #!/usr/bin/env bash
 # scripts/bench/publish.sh [--register] <result.json>
 set -euo pipefail
-: "${BENCH_MACHINE_ID:?}" "${BENCH_RESULTS_REPO:?}"
+: "${BENCH_MACHINE_ID:?}" "${BENCH_PUSH_URL:?}"
 result=$1
 [[ $(jq -r .env.machine "$result") == "$BENCH_MACHINE_ID" ]] || { echo "machine id mismatch" >&2; exit 1; }
 sha=$(jq -r .commit "$result")
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
-git clone --depth 1 "$BENCH_RESULTS_REPO" "$work"
+git clone --depth 1 --single-branch --branch gh-pages "$BENCH_PUSH_URL" "$work"
 mdir="$work/machines/$BENCH_MACHINE_ID"
 [[ -f $mdir/machine.json ]] || { echo "not registered: run with --register" >&2; exit 1; }
 # hardware が登録時と違えば拒否する（新しい ID で登録し直す）
@@ -396,21 +404,21 @@ mkdir -p "$(dirname "$mdir/$dest")" && cp "$result" "$mdir/$dest"
 python3 scripts/bench/compare.py --append-index "$result" "$dest" "$mdir/runs.json"
 git -C "$work" add -A
 git -C "$work" commit -m "bench: $BENCH_MACHINE_ID ${sha:0:7}"
-# 他のマシンと同時に push したときのため。書くのは自分の machines/<id>/ だけなので rebase は衝突しない
+# 他のマシンや L1 と同時に push したときのため。書くのは自分の machines/<id>/ だけなので rebase は衝突しない
 for _ in 1 2 3; do
-  git -C "$work" push origin HEAD:main && exit 0
-  git -C "$work" pull --rebase origin main
+  git -C "$work" push origin HEAD:gh-pages && exit 0
+  git -C "$work" pull --rebase origin gh-pages
 done
 exit 1
 ```
 
-- 複数のマシンが同じリポジトリに push しても、各マシンが書くのは自分の `machines/<id>/` だけなので、競合するのは push の順番だけ（rebase で解決できる）。`machines.json` を書くのは `--register` のときだけ。
+- 複数のマシン（と L1 の job）が gh-pages に push しても、各マシンが書くのは自分の `machines/<id>/` だけなので、競合するのは push の順番だけ（rebase で解決できる）。`machines.json` を書くのは `--register` のときだけ。
 - **任意の ref の計測**（回帰の二分探索）は `run.sh --ref <sha>` を手で実行し、publish はしない。結果は `compare.py` で手元で比べる。グラフに載せるのは master の定期実行だけにする。
 - 失敗の通知は、まずは `status.json` を可視化ページに表示するだけにする。issue を自動で起票するには token をマシンに置く必要があるので、必要になってから考える。
 
 ### 5.5 方式 A に移る場合
 
-runner を登録できるようになったら、`nightly.sh` の 2〜4 を Actions の job（§5.7 の `full`）に移す。結果用リポジトリの配置とマシン ID はそのまま使い、push には結果用リポジトリ向けの fine-grained token を secret にして使う。
+runner を登録できるようになったら、`nightly.sh` の 2〜4 を Actions の job（§5.7 の `full`）に移す。gh-pages 上の配置とマシン ID はそのまま使う。push には deploy key の代わりに job の `GITHUB_TOKEN` を使えるので、固定マシンから鍵を消せる。
 
 ### 5.6 self-hosted runner の安全策（方式 A）
 
@@ -437,8 +445,7 @@ on:
       ref: { description: "commit / branch to measure", required: false }
 
 permissions:
-  contents: read
-  pull-requests: write            # L2 のコメント
+  contents: read                  # 必要な job でだけ広げる
 
 jobs:
   instructions:                   # L1
@@ -453,16 +460,18 @@ jobs:
       - run: python3 scripts/bench/compare.py --iai-to-gab target/iai > gab.json
       - uses: benchmark-action/github-action-benchmark@v1
         with:
+    permissions:
+      contents: write             # gh-pages への push（fork の PR では読み取り専用になる）
+      pull-requests: write        # comment-on-alert
           tool: customSmallerIsBetter
           output-file-path: gab.json
-          benchmark-data-dir-path: instructions
-          gh-repository: github.com/mox692/spoolith-bench   # 結果用リポジトリ（§5.2）
-          gh-pages-branch: main
+          benchmark-data-dir-path: instructions          # gh-pages ブランチ上のディレクトリ（§5.2）
+          gh-pages-branch: gh-pages
           auto-push: ${{ github.event_name == 'push' }}   # master だけ記録する
           alert-threshold: "103%"
           fail-on-alert: true
           comment-on-alert: true
-          github-token: ${{ secrets.BENCH_RESULTS_TOKEN }} # 結果用リポジトリにだけ書ける fine-grained token
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
   ab:                             # L2
     if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'bench')
@@ -476,6 +485,9 @@ jobs:
       - run: gh pr comment ${{ github.event.number }} --body-file comment.md --edit-last || gh pr comment ${{ github.event.number }} --body-file comment.md
         env: { GH_TOKEN: "${{ github.token }}" }
 
+    permissions:
+      contents: read
+      pull-requests: write        # 結果のコメント
   full:                           # L3
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: [self-hosted, linux, bench]
@@ -487,9 +499,12 @@ jobs:
       - run: scripts/bench/run.sh --dir /mnt/bench --out result.json   # 環境チェックに失敗したら止まる
       - uses: actions/upload-artifact@v4
         with: { name: bench-result, path: result.json }
-      # 方式 B と同じ publish.sh を使う。マシン ID は runner 上の /etc/spoolith-bench/machine.env から読む
+      # 方式 B と同じ publish.sh を使う。マシン ID は runner 上の /etc/spoolith-bench/machine.env から読み、
+      # push には deploy key ではなく job の token を使う
       - if: ${{ !inputs.ref }}                 # 任意 ref の手動実行は記録しない
         run: scripts/bench/publish.sh result.json
+    permissions:
+      contents: write             # gh-pages への push
 ```
 
 - `schedule` の L3 は、master の HEAD が前回計測と同じなら最初の step で終える。
@@ -499,6 +514,8 @@ jobs:
 
 ## 6. 固定マシンの条件
 
+        env:
+          BENCH_PUSH_URL: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
 L3 の数値を信頼できるものにするための条件。`scripts/bench/run.sh` が実行前に確認し、満たさなければ警告を JSON の `env` に残す（重大なものは中止）。
 
 - **OS / FS**: Linux、ext4 または xfs（`noatime`）。ベンチ専用のパーティション（`/mnt/bench`）。tmpfs ではないこと。
@@ -535,10 +552,10 @@ L3 の数値を信頼できるものにするための条件。`scripts/bench/ru
 3. （P0）**fixed-rate シナリオ（R）と HDR histogram**: `benches/scenarios.rs`。ring thread の CPU 使用率とバッチレイテンシ。
 4. （P1）**`metrics` feature と `RingStats`**: crate に flush 統計を入れ、F を出す。write amplification（`/proc/self/io`）も。CI に `--features metrics` のビルドを足す。
 5. （P1 / P2）**memory（M）/ open（O）シナリオ**。
-6. （P1）**L1**: `benches/instructions.rs` と `bench.yml` の `instructions` job。結果用リポジトリ（§5.2）を作る。
+6. （P1）**L1**: `benches/instructions.rs` と `bench.yml` の `instructions` job。orphan の gh-pages ブランチと Pages の設定、ruleset（§5.2）を用意する。
 7. （P1）**L2**: `scripts/bench/ab.sh` と `ab` job。
 8. （P1）**L3**: 固定マシンの準備（§6）、マシン ID の登録、`run.sh` / `nightly.sh` / `publish.sh`、systemd timer（方式 B）。
-9. （P1）**可視化ページ**: 結果用リポジトリの `index.html` / `app.js`（§5.3）。マシンごとの線、基準比、変化点の表示。
+9. （P1）**可視化ページ**: gh-pages ブランチの `index.html` / `app.js`（§5.3）。マシンごとの線、基準比、変化点の表示。
 10. （P2）**reader（D）**: Step 4b 以降に足す。append → durable の遅延も Durable reader で取り直す。
 11. （P2）**soak（S）**: 週次の schedule を足す。
 
@@ -549,7 +566,7 @@ L3 の数値を信頼できるものにするための条件。`scripts/bench/ru
 ## 9. 未確定事項
 
 - 固定マシンを用意できるか。できない場合、L3 を CodSpeed や Bencher のベアメタル runner で代替するか（自前ハーネスの JSON をそのまま渡せるか、無料枠の条件を含めて要確認）。
-- 結果用リポジトリの名前と公開範囲（本設計では `spoolith-bench` を public の Pages で公開する前提）。
+- gh-pages 以外のブランチへの push まで ruleset で制限するか（§5.2。共同作業者が増えたら見直す）。
 - 方式 A（self-hosted runner）に移るか、移るならいつか。
 - L1 の閾値（3 %）と L3 の閾値（110 %、3·MAD）は、実際の揺れを数週間見てから決め直す。
 - Linux 以外（macOS）のベンチ対応をいつ入れるか（入れるなら L3 とは別系列で、SyncMode::None のみ）。
