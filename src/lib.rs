@@ -15,6 +15,7 @@ mod reader;
 mod recovery;
 mod remote;
 mod ring;
+mod stats;
 
 #[cfg(test)]
 mod tests;
@@ -26,3 +27,5 @@ pub use monitor::{ReaderPosition, RingMonitor};
 pub use reader::{LagPolicy, Reader, ReaderKind, ReaderOptions, StartAt, Visibility};
 pub use remote::{Batch, Event, RingHandle, SubscribeOptions, Subscription};
 pub use ring::{AppendError, ReadError, Record, Ring, RingDriver};
+#[cfg(feature = "metrics")]
+pub use stats::{Log2Histogram, RingStats};

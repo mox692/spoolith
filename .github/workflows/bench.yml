@@ -1,0 +1,144 @@
+name: bench
+
+on:
+  pull_request:
+    # `labeled` starts the A/B job when the `bench` label is added
+    types: [opened, synchronize, reopened, labeled]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+concurrency:
+  # a label being added must not cancel the run for the latest commit
+  group: bench-${{ github.ref }}-${{ github.event.action == 'labeled' && 'label' || 'code' }}
+  # pushes to master record results on gh-pages one after another
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # L1: instruction counts under Valgrind. Unlike wall-clock time they barely depend on the
+  # runner, so a regression against the last master result fails the job.
+  instructions:
+    # adding a label does not change the code
+    if: github.event.action != 'labeled'
+    runs-on: ubuntu-latest
+    permissions:
+      # push the results to gh-pages and comment on the commit (read-only on fork PRs)
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y valgrind
+      # the runner must have the same version as the gungraun dev-dependency
+      - name: Install gungraun-runner
+        run: |
+          version=$(grep -A1 '^name = "gungraun"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
+          if ! gungraun-runner --version 2>/dev/null | grep -qF "$version"; then
+            cargo install gungraun-runner --version "$version" --locked
+          fi
+      - name: Run
+        run: |
+          cargo bench --locked --bench instructions -- --output-format=json > instructions.jsonl
+          python3 scripts/bench/gab_instructions.py gab.json "$GITHUB_STEP_SUMMARY" < instructions.jsonl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: instructions
+          path: instructions.jsonl
+      # comparing and recording needs the gh-pages branch; until it exists, only the summary
+      - name: Check gh-pages
+        id: pages
+        run: |
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::no gh-pages branch yet: results are not compared or recorded"
+          fi
+      - if: steps.pages.outputs.exists == 'true'
+        uses: benchmark-action/github-action-benchmark@v1
+        with:
+          name: instructions
+          tool: customSmallerIsBetter
+          output-file-path: gab.json
+          gh-pages-branch: gh-pages
+          benchmark-data-dir-path: instructions
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          # only master is recorded; pull requests are compared against it
+          auto-push: ${{ github.event_name == 'push' }}
+          alert-threshold: "103%"
+          fail-on-alert: true
+          comment-on-alert: ${{ github.event_name == 'push' }}
+
+  # Updates the benchmark page, and publishes it together with the results of `instructions`.
+  site:
+    needs: instructions
+    # also after a regression: its results are recorded, and should be visible
+    if: ${{ !cancelled() && github.ref == 'refs/heads/master' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/bench/deploy_pages.sh
+      # pushes made with GITHUB_TOKEN do not start a Pages build
+      - name: Request a Pages build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # only one build can run at a time
+          for delay in 20 40 0; do
+            gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds" && exit 0
+            sleep "$delay"
+          done
+          echo "::warning::could not request a Pages build: the site shows old results until the next build"
+
+  # L2: the throughput bench of the base and of the PR, alternated on the same runner. Wall-clock
+  # numbers on a shared runner are noisy, so this only reports; it never fails the PR. Runs when
+  # the PR has the `bench` label.
+  ab:
+    if: >-
+      github.event_name == 'pull_request'
+      && contains(github.event.pull_request.labels.*.name, 'bench')
+      && (github.event.action != 'labeled' || github.event.label.name == 'bench')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # the base commit is built from the history
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run
+        run: scripts/bench/ab.sh "${{ github.event.pull_request.base.sha }}" --rounds 5 --seconds 1 --dir /dev/shm --out ab
+      - name: Report
+        run: |
+          python3 scripts/bench/ab_compare.py ab > ab.md
+          cat ab.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ab
+          path: ab
+      # one comment per PR, updated on every run; fork PRs get a read-only token, but the job
+      # summary has the same report
+      - name: Comment
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
+            --jq '.[] | select(.body | startswith("<!-- spoolith-ab -->")) | .id' | tail -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@ab.md >/dev/null
+          else
+            gh pr comment "$PR" --body-file ab.md
+          fi

@@ -1,0 +1,115 @@
+/* The order of the series colors keeps neighbors apart for color-blind readers. The dark colors
+   are chosen for the dark surface, not derived from the light ones. */
+:root {
+  color-scheme: light dark;
+  --page: light-dark(#f9f9f7, #0d0d0d);
+  --surface: light-dark(#fcfcfb, #1a1a19);
+  --ink: light-dark(#0b0b0b, #f0efec);
+  --ink-2: light-dark(#52514e, #c3c2b7);
+  --grid: light-dark(#e1e0d9, #2c2c2a);
+  --axis: light-dark(#c3c2b7, #383835);
+  --muted: #898781;
+  --border: light-dark(rgb(11 11 11 / 10%), rgb(255 255 255 / 10%));
+  --good: #0ca30c;
+  --critical: #d03b3b;
+  --series-0: light-dark(#2a78d6, #3987e5);
+  --series-1: light-dark(#eb6834, #d95926);
+  --series-2: light-dark(#1baf7a, #199e70);
+  --series-3: light-dark(#eda100, #c98500);
+  --series-4: light-dark(#e87ba4, #d55181);
+  --series-5: light-dark(#008300, #0ca30c);
+  --series-6: light-dark(#6250d6, #9085e9);
+  --series-7: light-dark(#e34948, #e66767);
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+body {
+  margin: 0 auto;
+  max-width: 1200px;
+  padding: 16px;
+  background: var(--page);
+  color: var(--ink);
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+h1 { margin: 8px 0 0; font-size: 22px; }
+h2 { margin: 0 0 4px; font-size: 16px; overflow-wrap: anywhere; }
+header p { margin: 4px 0 20px; color: var(--ink-2); }
+a { color: inherit; }
+:focus-visible { outline: 2px solid var(--series-0); outline-offset: 2px; }
+
+.card {
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.note { margin: 0 0 8px; color: var(--ink-2); font-size: 12px; }
+.key { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 8px; }
+.worse { color: var(--critical); }
+.better { color: var(--good); }
+
+#filters { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 20px; }
+label { display: flex; flex-direction: column; gap: 2px; color: var(--ink-2); font-size: 12px; min-width: 0; }
+label.wide { flex: 1 1 280px; }
+select, button {
+  max-width: 100%;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--axis);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 14px;
+}
+button { cursor: pointer; }
+#commit { width: fit-content; }
+
+#legend { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+#legend button { display: flex; align-items: center; gap: 6px; border-color: var(--border); }
+#legend button[aria-pressed="false"] { color: var(--ink-2); text-decoration: line-through; }
+#legend button[aria-pressed="false"] svg { opacity: 0.3; }
+.link { min-height: 0; padding: 0; border: 0; background: none; text-align: left; text-decoration: underline; }
+
+.scroll { overflow-x: auto; }
+.card .scroll { max-height: 420px; overflow-y: auto; }
+.scroll table { min-width: 640px; }
+table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { padding: 4px 16px 4px 0; border-bottom: 1px solid var(--grid); text-align: left; vertical-align: top; }
+th { color: var(--ink-2); font-size: 12px; font-weight: 500; white-space: nowrap; }
+td.number { white-space: nowrap; }
+summary { cursor: pointer; padding: 8px 0; color: var(--ink-2); }
+
+.chart svg { display: block; }
+.chart.loading { opacity: 0.5; }
+.chart text { fill: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+.chart .value { fill: var(--ink); }
+.chart .worse { fill: var(--critical); }
+.chart .better { fill: var(--good); }
+.chart .grid { stroke: var(--grid); }
+.chart .axis { stroke: var(--axis); }
+.chart .change, .chart .crosshair { stroke: var(--muted); }
+.chart .selected { stroke: var(--ink-2); }
+#trend svg { touch-action: pan-y; cursor: pointer; }
+
+#tooltip {
+  position: fixed;
+  z-index: 1;
+  max-width: min(360px, calc(100vw - 16px));
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  box-shadow: 0 2px 12px rgb(0 0 0 / 20%);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+#tooltip p { margin: 2px 0; color: var(--ink-2); }
+#tooltip strong { color: var(--ink); }
+#tooltip svg, td svg { margin-right: 6px; vertical-align: middle; }

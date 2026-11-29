@@ -8,22 +8,26 @@
 //!
 //! `direct` is the cost of the ring itself; `channel` adds the cross-thread hand-off of a
 //! real application. Every case runs unthrottled for a fixed time, so a case ends up
-//! limited by whichever of append, channel or disk is slowest (`appends stalled` shows if
-//! the disk was).
+//! limited by whichever of append, channel or disk is slowest (`stalled` shows if the disk
+//! was).
 //!
-//! `cargo bench --bench throughput -- [SECONDS] [DIR]`
+//! `cargo bench --bench throughput -- [SECONDS] [DIR] [OPTIONS]` (options: `benches/common`)
 //!
 //! DIR defaults to `$TMPDIR`. Put it on the disk you care about: tmpfs measures no I/O.
 
 use std::io;
 use std::path::Path;
+use std::sync::mpsc as std_mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use spoolith::{ChecksumMode, Config, Preallocate, Ring, SyncMode};
-use tokio::runtime::{Builder, LocalOptions};
+use spoolith::{ChecksumMode, Config, Ring, SyncMode};
 use tokio::sync::mpsc;
-use tokio::task::spawn_local;
+
+use crate::common::flush::FlushProbe;
+use crate::common::probe::{Probe, ProbeResult};
+use crate::common::ring::{self, ring_thread};
+use crate::common::{self, Metric};
 
 const PAYLOADS: [usize; 4] = [16, 64, 256, 1024];
 
@@ -33,7 +37,7 @@ enum Source {
     Channel,
 }
 
-struct Case {
+pub struct Case {
     source: Source,
     payload: usize,
     sync: SyncMode,
@@ -46,97 +50,115 @@ struct Outcome {
     elapsed: Duration,
     /// Appends that found the runway full and had to wait for the disk.
     stalls: u64,
+    probe: ProbeResult,
+    /// Empty without the `metrics` feature.
+    flush: Vec<Metric>,
 }
 
-fn config(path: &Path, sync: SyncMode, checksum: ChecksumMode) -> Config {
-    let seg = 256 << 10;
-    // 64 MiB on disk, 16 MiB in memory
-    let mut cfg = Config::new(path, 256);
-    cfg.segment_size = seg;
-    cfg.memory_segments = 64;
-    cfg.runway_segments = 16;
-    cfg.max_flush_bytes = 8 * u64::from(seg);
-    cfg.flush_interval = Duration::from_millis(100);
-    cfg.flush_threshold = 8 * u64::from(seg);
-    cfg.io.preallocate = Preallocate::Fallocate;
-    cfg.warm_segments = 1;
-    cfg.sync = sync;
-    cfg.checksum = checksum;
-    cfg
-}
-
-fn main() -> io::Result<()> {
-    // `cargo bench` appends `--bench`; ignore flags
-    let mut args = std::env::args().skip(1).filter(|a| !a.starts_with('-'));
-    let seconds: f64 = match args.next() {
-        Some(s) => s.parse().map_err(io::Error::other)?,
-        None => 2.0,
-    };
-    let dir = match args.next() {
-        Some(d) => tempfile::tempdir_in(d)?,
-        None => tempfile::tempdir()?,
-    };
-    let duration = Duration::from_secs_f64(seconds);
-
-    println!(
-        "{seconds}s per case, dir = {}\n\n{:<8} {:>7} {:<5} {:<6} {:>12} {:>10} {:>10} {:>9}",
-        dir.path().display(),
-        "source",
-        "payload",
-        "sync",
-        "crc",
-        "appends/s",
-        "MiB/s",
-        "ns/append",
-        "stalled"
-    );
+/// All cases, in table order.
+pub fn cases() -> Vec<Case> {
+    let mut cases = Vec::new();
     for source in [Source::Direct, Source::Channel] {
-        // `sync = none` separates the cost of fdatasync (F_FULLFSYNC on macOS) from the rest
+        // `sync = none` separates the cost of fdatasync from the rest
         for (sync, checksum) in [
             (SyncMode::Data, ChecksumMode::None),
             (SyncMode::None, ChecksumMode::None),
             (SyncMode::Data, ChecksumMode::PerRecord),
         ] {
             for payload in PAYLOADS {
-                let case = Case {
+                cases.push(Case {
                     source,
                     payload,
                     sync,
                     checksum,
-                };
-                let path = dir.path().join("bench.ring");
-                let _ = std::fs::remove_file(&path);
-                let out = run(&case, config(&path, sync, checksum), duration)?;
-                report(&case, &out);
+                });
             }
         }
     }
-    Ok(())
+    cases
 }
 
-fn report(case: &Case, out: &Outcome) {
-    let secs = out.elapsed.as_secs_f64();
-    println!(
-        "{:<8} {:>6}B {:<5} {:<6} {:>12.0} {:>10.1} {:>10.0} {:>9}",
-        match case.source {
+impl Case {
+    fn source_name(&self) -> &'static str {
+        match self.source {
             Source::Direct => "direct",
             Source::Channel => "channel",
-        },
-        case.payload,
-        match case.sync {
+        }
+    }
+
+    fn sync_name(&self) -> &'static str {
+        match self.sync {
             SyncMode::None => "none",
             SyncMode::Data => "data",
             SyncMode::Full => "full",
-        },
-        match case.checksum {
+        }
+    }
+
+    fn crc_name(&self) -> &'static str {
+        match self.checksum {
             ChecksumMode::None => "none",
             ChecksumMode::PerRecord => "record",
-        },
-        out.appends as f64 / secs,
-        out.bytes as f64 / secs / (1 << 20) as f64,
-        secs * 1e9 / out.appends as f64,
-        out.stalls,
-    );
+        }
+    }
+}
+
+impl common::Case for Case {
+    fn name(&self) -> String {
+        format!(
+            "throughput/{}/{}B/{}/{}",
+            self.source_name(),
+            self.payload,
+            self.sync_name(),
+            self.crc_name()
+        )
+    }
+
+    fn params(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("source", self.source_name().into()),
+            ("payload", format!("{}B", self.payload)),
+            ("sync", self.sync_name().into()),
+            ("crc", self.crc_name().into()),
+        ]
+    }
+
+    fn run(&self, dir: &Path, duration: Duration) -> io::Result<Vec<Metric>> {
+        let path = dir.join("bench.ring");
+        let mut cfg = ring::config(&path);
+        cfg.sync = self.sync;
+        cfg.checksum = self.checksum;
+        let out = run(self, cfg, duration)?;
+        // the file is 64 MiB; do not keep one per run until the parent cleans up
+        std::fs::remove_file(&path)?;
+        let secs = out.elapsed.as_secs_f64();
+        let mut metrics = vec![
+            Metric::new(
+                "appends_per_sec",
+                "appends/s",
+                "1/s",
+                0,
+                out.appends as f64 / secs,
+            ),
+            Metric::new(
+                "mib_per_sec",
+                "MiB/s",
+                "MiB/s",
+                1,
+                out.bytes as f64 / secs / (1 << 20) as f64,
+            ),
+            Metric::new(
+                "ns_per_append",
+                "ns/append",
+                "ns",
+                0,
+                secs * 1e9 / out.appends as f64,
+            ),
+            Metric::new("stalls", "stalled", "count", 0, out.stalls as f64),
+        ];
+        metrics.extend(out.probe.metrics(out.appends));
+        metrics.extend(out.flush);
+        Ok(metrics)
+    }
 }
 
 fn run(case: &Case, cfg: Config, duration: Duration) -> io::Result<Outcome> {
@@ -152,6 +174,8 @@ fn run(case: &Case, cfg: Config, duration: Duration) -> io::Result<Outcome> {
         }
         Source::Channel => {
             let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4096);
+            // the producer must outlive the probe on the ring thread, which samples its CPU
+            let (release_tx, release_rx) = std_mpsc::channel::<()>();
             let payload = vec![0xa5u8; case.payload];
             let producer = thread::Builder::new()
                 .name("producer".into())
@@ -168,34 +192,17 @@ fn run(case: &Case, cfg: Config, duration: Duration) -> io::Result<Outcome> {
                             break;
                         }
                     }
+                    drop(tx);
+                    // returns once the ring thread is done measuring, or has failed
+                    let _ = release_rx.recv();
                 })?;
-            let ring = thread::Builder::new()
-                .name("ring".into())
-                .spawn(move || ring_thread(cfg, |ring| channel(ring, &mut rx)))?;
+            let ring = thread::Builder::new().name("ring".into()).spawn(move || {
+                ring_thread(cfg, |ring| channel(ring, &mut rx, duration, release_tx))
+            })?;
             producer.join().unwrap();
             ring.join().unwrap()
         }
     }
-}
-
-/// Opens the ring on a `LocalRuntime`, runs `body` next to the driver, then shuts down.
-fn ring_thread<B, F>(cfg: Config, body: B) -> io::Result<Outcome>
-where
-    B: FnOnce(Ring) -> F,
-    F: Future<Output = io::Result<Outcome>>,
-{
-    let rt = Builder::new_current_thread()
-        .enable_time()
-        .build_local(LocalOptions::default())?;
-    let (ring, driver) = Ring::open(cfg)?;
-    rt.block_on(async {
-        let driver = spawn_local(driver.run());
-        let out = body(ring.clone()).await?;
-        // the final flush is not part of the measured time
-        ring.shutdown().await?;
-        driver.await.map_err(io::Error::other)??;
-        Ok(out)
-    })
 }
 
 /// Appends in a loop on the ring thread until `duration` has passed.
@@ -204,6 +211,8 @@ async fn direct(ring: Ring, payload: usize, duration: Duration) -> io::Result<Ou
     let mut appends = 0u64;
     let mut stalls = 0u64;
     let first = ring.write_pos();
+    let probe = Probe::start(&["ring", "ring-flush"], duration)?;
+    let flush = FlushProbe::start(&ring);
     let start = Instant::now();
     loop {
         for _ in 0..256 {
@@ -218,20 +227,33 @@ async fn direct(ring: Ring, payload: usize, duration: Duration) -> io::Result<Ou
             break;
         }
     }
+    let elapsed = start.elapsed();
+    let flush = flush.finish(&ring, appends * payload.len() as u64);
     Ok(Outcome {
         appends,
         bytes: ring.write_pos() - first,
-        elapsed: start.elapsed(),
+        elapsed,
         stalls,
+        probe: probe.finish()?,
+        flush,
     })
 }
 
-/// Appends whatever the producer thread sends, like the example's ingest task.
-async fn channel(ring: Ring, rx: &mut mpsc::Receiver<Vec<u8>>) -> io::Result<Outcome> {
+/// Appends whatever the producer thread sends, like the example's ingest task. `release` lets
+/// the producer exit once it has been measured.
+async fn channel(
+    ring: Ring,
+    rx: &mut mpsc::Receiver<Vec<u8>>,
+    duration: Duration,
+    release: std_mpsc::Sender<()>,
+) -> io::Result<Outcome> {
     let mut batch = Vec::with_capacity(512);
     let mut appends = 0u64;
+    let mut payload_bytes = 0u64;
     let mut stalls = 0u64;
     let first = ring.write_pos();
+    let probe = Probe::start(&["ring", "ring-flush", "producer"], duration)?;
+    let flush = FlushProbe::start(&ring);
     let start = Instant::now();
     while rx.recv_many(&mut batch, 512).await > 0 {
         for p in batch.drain(..) {
@@ -240,12 +262,19 @@ async fn channel(ring: Ring, rx: &mut mpsc::Receiver<Vec<u8>>) -> io::Result<Out
                 ring.append(&p).await.map_err(io::Error::other)?;
             }
             appends += 1;
+            payload_bytes += p.len() as u64;
         }
     }
+    let elapsed = start.elapsed();
+    let flush = flush.finish(&ring, payload_bytes);
+    let probe = probe.finish()?;
+    let _ = release.send(());
     Ok(Outcome {
         appends,
         bytes: ring.write_pos() - first,
-        elapsed: start.elapsed(),
+        elapsed,
         stalls,
+        probe,
+        flush,
     })
 }

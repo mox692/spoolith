@@ -14,7 +14,8 @@
 - Run the same checks as the CI `lint` job and fix any failure before committing:
   - `cargo fmt --check` (run `cargo fmt` to fix)
   - `cargo clippy --all-targets -- -D warnings`
-  - `cargo doc --no-deps`
+  - `cargo clippy --all-targets --features metrics -- -D warnings`
+  - `cargo doc --no-deps` and `cargo doc --no-deps --features metrics`
 
 ## Commit messages
 
