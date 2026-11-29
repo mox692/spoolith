@@ -174,13 +174,14 @@ benches/
     env.rs             # マシン情報の収集
 scripts/bench/
   gab_instructions.py  # instructions の JSON を github-action-benchmark の入力に変換（L1）
-  run.sh               # 固定マシン用: 環境チェック → 実行 → JSON 生成
+  run.sh               # L3: 環境チェック → build → 実行 → 1 つの JSON
   ab.sh                # L2: base と head を build し、同じマシンで交互に走らせる
   ab_compare.py        # L2: ab.sh の結果を比べて Markdown の報告にする
-  compare.py           # L3: 同じマシンの過去の run との比較（前回比、移動中央値）
-  nightly.sh           # 方式 B の定期実行の入口（§5.4）
-  publish.sh           # 結果を gh-pages ブランチへ push（§5.4）
-  fingerprint.sh       # マシンのハードウェア fingerprint（§5.2）
+  lib.sh               # 共通の関数（設定の読み込み、commit の取り出し、build）
+  l3.py                # L3: 結果の結合・比較、ハードウェア情報、gh-pages の登録・記録・alerts
+  nightly.sh           # L3: 定期実行の入口（§5.4）
+  publish.sh           # L3: 登録・結果・失敗を gh-pages ブランチへ push（§5.4）
+  systemd/             # L3: service と timer
 ```
 
 ### 3.2 CLI
@@ -198,7 +199,7 @@ cargo bench --bench scenarios -- \
 
 ### 3.3 出力形式
 
-1 回の実行で 1 つの JSON。生データとしてそのまま gh-pages ブランチに置き（§5.2）、可視化ページ（§5.3）はこれを直接読む。
+ベンチのバイナリ 1 回につき 1 つの JSON を書く。L3 では `run.sh` が throughput と scenarios の JSON を 1 つにまとめ（`l3.py merge`）、`commit_time`、`hardware`（§5.2）、`env.warnings`（§6）を足す。生データとしてそのまま gh-pages ブランチに置き（§5.2）、可視化ページ（§5.3）はこれを直接読む。
 
 ```json
 {
@@ -325,7 +326,7 @@ L1 と L3 の結果は、どちらも **spoolith 本体の `gh-pages` ブラン�
   - **gh-pages**: force push と削除を禁止する（通常の push は許す）。結果の履歴を消されないようにするため。
   - 鍵が漏れた場合に起きうるのは、gh-pages への不正な追記と、保護していないブランチへの push まで。気になるなら、gh-pages 以外の全ブランチの作成・更新を制限する ruleset を足す（bypass は管理者のみ）。
   - deploy key が ruleset の対象になること（bypass の一覧に deploy key を入れなければ制限されること）は、設定するときに GitHub の現在の仕様で確認する。
-- L1 と L3 は別のディレクトリにしか書かないので、同時に push しても競合するのは push の順番だけ（§5.4 の rebase で解決できる）。
+- L1 と L3 は別のディレクトリにしか書かないので、同時に push しても競合するのは push の順番だけ（§5.4 のやり直しで解決できる）。
 
 `gh-pages` の配置。**各マシンは `machines/<id>/` の下にだけ書く**:
 
@@ -347,7 +348,7 @@ gh-pages ブランチ/
 
 #### マシン ID
 
-- 各マシンに一度だけ設定ファイルを置く。`run.sh` はここからだけ ID を読み、§3.3 の `env.machine` に埋め込む。
+- 各マシンに一度だけ設定ファイルを置く。スクリプトがこれを読み、ID は §3.3 の `env.machine` に入る。全項目とセットアップの手順は `docs/bench-machine.md`。
 
   ```sh
   # /etc/spoolith-bench/machine.env
@@ -357,9 +358,13 @@ gh-pages ブランチ/
   BENCH_DIR=/mnt/bench
   ```
 
-- ID は `^[a-z0-9][a-z0-9-]{0,31}$`。hostname は使わない（結果は公開されるので、hostname・IP・ユーザ名は JSON に入れない）。
-- **登録**: `publish.sh --register` を初回に一度だけ実行し、`machines/<id>/machine.json` と `machines.json` を書く。`machine.json` には CPU 型番、コア数、SMT、メモリ量、device 型番、FS を書き、それらから計算した **fingerprint**（sha256）を持たせる。
-- **ハードウェアが変わったら新しい ID にする**: publish のたびに fingerprint を計算し直し、登録時と違えば publish を拒否する。CPU やディスクを替えたのに同じ系列に数値が混ざるのを防ぐためで、新しい ID（`nvme-02` など）で登録し直す。
+- ID は `^[a-z0-9][a-z0-9-]{0,31}$`。結果は公開されるので、hostname・IP・ユーザ名・パスを載せない:
+  - hostname は ID に使わない。
+  - `env` は、公開してよい項目だけを `l3.py merge` で選んで写す。mount 元（`/dev/mapper/<hostname>--vg-root` のように hostname を含むことがある）は載せない。
+  - gh-pages の commit の author は固定の名前にする（git の既定は `user@hostname`）。
+  - `status.json` には失敗した段階だけを書き、エラーメッセージは書かない。
+- **登録**: `publish.sh --register` を初回に実行し、`machines/<id>/machine.json` と `machines.json` を書く（同じハードウェアで再実行すると label だけを更新する）。`machine.json` には CPU の型番と数、SMT、メモリ量、disk の model と容量（LVM や RAID の下の物理 disk まで辿る）、FS と、それらから計算した **fingerprint**（sha256）を入れる。再起動や kernel の更新で変わる値（device 名、`MemTotal`）は使わない。
+- **ハードウェアが変わったら新しい ID にする**: ハードウェアの情報は**計測したとき**に結果へ入れておき（publish は後日になることがある）、登録時の fingerprint と違えば publish を拒否する。CPU やディスクを替えたのに同じ系列に数値が混ざるのを防ぐためで、新しい ID（`nvme-02` など）で登録し直す。
 - **ソフトウェアの変化は拒否しない**: kernel、rustc、governor などは毎回の `env` に記録し、可視化で変化点として表示する（§5.3）。
 
 ### 5.3 可視化
@@ -375,65 +380,27 @@ github-action-benchmark は Actions の中で動く前提で、グラフもマ�
 
 ### 5.4 方式 B の実行と publish
 
-固定マシンでは systemd timer で毎日起動する:
-
-```ini
-# /etc/systemd/system/spoolith-bench.timer
-[Timer]
-OnCalendar=*-*-* 03:00:00
-Persistent=true
-
-# /etc/systemd/system/spoolith-bench.service
-[Service]
-Type=oneshot
-User=bench
-EnvironmentFile=/etc/spoolith-bench/machine.env
-ExecStart=/home/bench/spoolith/scripts/bench/nightly.sh
-```
+実装は `scripts/bench/`。systemd timer（`scripts/bench/systemd/`）が毎日 03:00 に `nightly.sh` を起動する。手順は `docs/bench-machine.md`。
 
 `nightly.sh` が行うこと:
 
-1. spoolith を `git fetch` し、`origin/master` の sha が `runs.json` に既にあれば終了する（同じ commit を二度測らない）。
-2. ベンチ用の worktree をその sha に合わせ、`run.sh` を実行する（§6 の環境チェック込み）。
-3. `compare.py` で、同じマシンの直近の run と比べて `alerts` を作る（§7）。
-4. `publish.sh` で gh-pages ブランチに push する。
-5. 失敗したら、それも `status.json` に書いて push する。
+1. `git fetch` し、master の最新の commit がこのマシン ID で計測済みなら 3 へ進む。計測済みの commit は手元（state ディレクトリ）に覚えておくので、gh-pages を見なくても判断できる。
+2. `run.sh --ref <sha>` で計測し、結果を state の `outbox/` に置く。commit は `git archive` で一時ディレクトリに取り出す。ハングしたときも失敗を記録できるように、service の制限時間（3 時間）より短い 150 分で打ち切る。
+3. `outbox/` の結果を古い順に `publish.sh` で送る。送れなかったもの（ネットワークが無い、未登録）は残して次の実行で送り直す。ハードウェアが変わったなど、**二度と送れないもの**（exit 3）は `rejected/` に移す。
+4. fetch・計測の失敗と、3 の拒否は `status.json` に書いて push する。計測に失敗した commit は計測済みにしないので、次の日にもう一度試す。
 
-```sh
-#!/usr/bin/env bash
-# scripts/bench/publish.sh [--register] <result.json>
-set -euo pipefail
-: "${BENCH_MACHINE_ID:?}" "${BENCH_PUSH_URL:?}"
-result=$1
-[[ $(jq -r .env.machine "$result") == "$BENCH_MACHINE_ID" ]] || { echo "machine id mismatch" >&2; exit 1; }
-sha=$(jq -r .commit "$result")
-work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
-git clone --depth 1 --single-branch --branch gh-pages "$BENCH_PUSH_URL" "$work"
-mdir="$work/machines/$BENCH_MACHINE_ID"
-[[ -f $mdir/machine.json ]] || { echo "not registered: run with --register" >&2; exit 1; }
-# hardware が登録時と違えば拒否する（新しい ID で登録し直す）
-[[ $(scripts/bench/fingerprint.sh) == $(jq -r .fingerprint "$mdir/machine.json") ]] \
-  || { echo "hardware changed: register a new machine id" >&2; exit 1; }
-dest="raw/$(date -u +%Y/%m/%d)-${sha:0:7}.json"
-mkdir -p "$(dirname "$mdir/$dest")" && cp "$result" "$mdir/$dest"
-python3 scripts/bench/compare.py --append-index "$result" "$dest" "$mdir/runs.json"
-git -C "$work" add -A
-git -C "$work" commit -m "bench: $BENCH_MACHINE_ID ${sha:0:7}"
-# 他のマシンや L1 と同時に push したときのため。書くのは自分の machines/<id>/ だけなので rebase は衝突しない
-for _ in 1 2 3; do
-  git -C "$work" push origin HEAD:gh-pages && exit 0
-  git -C "$work" pull --rebase origin gh-pages
-done
-exit 1
-```
+`publish.sh` は、gh-pages を clone し、`l3.py` で変更し（結果なら検査、`alerts` の計算（§7）、`runs.json` への追加）、push する。
 
-- 複数のマシン（と L1 の job）が gh-pages に push しても、各マシンが書くのは自分の `machines/<id>/` だけなので、競合するのは push の順番だけ（rebase で解決できる）。`machines.json` を書くのは `--register` のときだけ。
-- **任意の ref の計測**（回帰の二分探索）は `run.sh --ref <sha>` を手で実行し、publish はしない。結果は `compare.py` で手元で比べる。グラフに載せるのは master の定期実行だけにする。
+- **push が競合したら、clone からやり直す**（3 回まで）。rebase にしないのは、`machines.json` は全マシンで共有するので、登録が重なると衝突しうるため。`l3.py` の変更は何度適用しても結果が同じになる（記録済みの commit は何もしない）。push が成功したのにエラーに見えた場合も、二重には記録されない。
+- **通常の計測以外は publish を拒否する**: 一部のベンチやケースだけの計測、環境チェックを `--force` で通した計測、未 commit の変更がある計測。
+- **任意の ref の計測**（回帰の二分探索）は `run.sh --ref <sha>` を手で実行し、publish はしない。結果は `l3.py compare` で手元で比べる。グラフに載せるのは master の定期実行だけにする。
+- **取り出したファイルの時刻は現在にする**（`tar -m`）。`git archive` はファイルの時刻を commit の時刻にするので、そのままだと、共有の target ディレクトリで cargo が「変更なし」と判断し、**別の commit のバイナリを計測してしまう**（古い日付の commit で再現した）。L2 の `ab.sh` も同じ関数を使う。
+- 同時に 2 つ計測しないように、`run.sh` は計測するディレクトリを `flock` する。
 - 失敗の通知は、まずは `status.json` を可視化ページに表示するだけにする。issue を自動で起票するには token をマシンに置く必要があるので、必要になってから考える。
 
 ### 5.5 方式 A に移る場合
 
-runner を登録できるようになったら、`nightly.sh` の 2〜4 を Actions の job（§5.7 の `full`）に移す。gh-pages 上の配置とマシン ID はそのまま使う。push には deploy key の代わりに job の `GITHUB_TOKEN` を使えるので、固定マシンから鍵を消せる。
+runner を登録できるようになったら、`nightly.sh` の計測と publish を Actions の job（§5.7 の `full`）に移す。gh-pages 上の配置とマシン ID はそのまま使う。push には deploy key の代わりに job の `GITHUB_TOKEN` を使えるので、固定マシンから鍵を消せる。
 
 ### 5.6 self-hosted runner の安全策（方式 A）
 
@@ -530,20 +497,20 @@ jobs:
 
 ## 6. 固定マシンの条件
 
-L3 の数値を信頼できるものにするための条件。`scripts/bench/run.sh` が実行前に確認し、満たさなければ警告を JSON の `env` に残す（重大なものは中止）。
+L3 の数値を信頼できるものにするための条件。`scripts/bench/run.sh` が実行前に確認し、満たさなければ警告を JSON の `env.warnings` に残す。tmpfs / overlay の上、空きが 20 GiB 未満、の 2 つは中止する（`--force` で実行できるが、publish はできない）。確認するのは FS の種類、`noatime`、空き容量、governor、turbo boost、SMT、load average。それ以外は設定する人が守る。設定の手順は `docs/bench-machine.md`。
 
 - **OS / FS**: Linux、ext4 または xfs（`noatime`）。ベンチ専用のパーティション（`/mnt/bench`）。tmpfs ではないこと。
 - **device**: NVMe。`write_cache` の設定と型番を記録する（§12.6）。
 - **CPU**:
   - cpufreq governor を `performance` にし、turbo boost を切る（`/sys/devices/system/cpu/intel_pstate/no_turbo` または `cpufreq/boost`）。
   - SMT を切るか、ベンチのスレッドを別の物理 core に置く。
-  - `ring` / `ring-flush` / `producer` を別々の core に pin する（`taskset`、あるいはハーネスの `--pin 2,3,4`）。可能なら `isolcpus` / `nohz_full` で OS から隔離する。
+  - `BENCH_CPUS` で、ベンチを動かす CPU を限定する（`taskset`）。thread ごとに別々の core に pin するには、ハーネス側の対応（`--pin`）が要る（未実装）。それまでは `isolcpus` で隔離した CPU を指定しない（隔離した CPU では負荷分散されず、全 thread が 1 つの CPU に載るため）。
 - **ノイズ源の停止**: ベンチ中は他の job を動かさない（runner の concurrency を 1 に）。cron、updatedb、ファイル索引などを止める。
-- **page cache**: ケースの前に `sync; echo 3 > /proc/sys/vm/drop_caches`（root が要るので、sudoers で該当コマンドだけ許可する）。
-- **温度**: 前のケースとの間に数秒空ける。
-- **toolchain**: `rust-toolchain.toml` か run.sh で版を固定する。rustc の更新はそれ自体を 1 回の変化点として記録する（JSON の `env.rustc` で分かる）。
+- **page cache**: ベンチのバイナリごとに、実行前に `sync` して drop_caches する（root が要るので、sudoers で該当コマンドだけ許可する。できなければ警告）。ケースごとに捨てるには、ハーネス側の対応が要る（未実装）。
+- **温度**: build の後と、ベンチのバイナリの間に 5 秒空ける。ケースの間には空けない。
+- **toolchain**: `machine.env` の `RUSTUP_TOOLCHAIN` で版を固定する。rustc の更新はそれ自体を 1 回の変化点として記録する（JSON の `env.rustc` で分かる）。
 
-マシンや OS を更新したら、系列を新しい machine 名で始める。
+ハードウェアや FS を変えたら、新しいマシン ID で系列を始める。OS や toolchain の更新は、同じ系列の変化点として扱う（§5.2）。
 
 ---
 
@@ -552,7 +519,12 @@ L3 の数値を信頼できるものにするための条件。`scripts/bench/ru
 - **L1（命令数）**: base 比 +3 % で fail。命令数はほぼ決定的なので、閾値を超えたら原因を説明できるはず。意図した変化なら PR 説明に書いて、閾値を一時的に外す（label `bench-accept`）。
 - **L2（A/B）**: 判定しない。base / head の median の比と、round ごとの値をコメントする。比が 0.95〜1.05 の間なら「差なし」と表示する。同じコードどうしを Docker で 0.3 秒 × 4 回比べても、appends/s の比が 0.94〜1.11 まで振れた（CPU ns/append は ±5 % 以内に収まった）。appends/s だけが外れたときは、まずノイズを疑う。
 - **L2 を使えるのは、base が共通のハーネス（`--out` で JSON を書く）を持っている PR だけ**。それより古い base では `ab.sh` がエラーで止まる。
-- **L3（固定マシン）**: publish の前に `compare.py` が、**同じマシンの**直近 10 回の median ± 3·MAD から外れた指標と、前回比 ±10 % を超えた指標を `runs.json` の `alerts` に書く。可視化ページで強調表示し、fail にはしない。比較は常に同じマシン ID の中だけで行う（マシン間の比較は §5.3 の基準比で目で見る）。
+- **L3（固定マシン）**: `publish.sh` が記録するときに、**同じマシン・同じ計測設定（秒数と繰り返し）**の直近 10 回と比べ、次の**両方**を満たす指標を `runs.json` の `alerts` に書く。可視化ページで強調表示し、fail にはしない。比較は常に同じマシン ID の中だけで行う（マシン間の比較は §5.3 の基準比で目で見る）。
+  - median ± 3·MAD の外にある（普段のばらつきより大きい）
+  - median から 10 % より大きく動いた（alloc 数と RSS には最小の変化量も決めてある）
+  - 片方だけを条件にしない理由: 1 回の計測に 1000 個以上の値があるので、3·MAD だけだと毎日何十個も外れる。ほとんど揺れない指標（RSS など）は MAD が 0 なので、わずかな差でも外れる。10 % だけだと、普段から揺れる指標（p99 など）が毎日外れる。
+  - 対象は主な指標だけにする（`l3.py` の `WATCHED`）。2 の冪のバケットで 2 倍単位に動く flush の histogram などは外す。
+  - 履歴が 5 回未満の間は判定しない。少しずつ遅くなる変化は median も一緒に動くので検知できない。グラフで見る。
 
 ---
 
@@ -569,7 +541,7 @@ L3 の数値を信頼できるものにするための条件。`scripts/bench/ru
 5. （P1 / P2）**memory（M）/ open（O）シナリオ**。
 6. （P1）**L1**: `benches/instructions` と `bench.yml` の `instructions` job。orphan の gh-pages ブランチと Pages の設定（branch の保護は 12）。
 7. （P1）**L2**: `scripts/bench/ab.sh` と `ab` job。
-8. （P1）**L3**: 固定マシンの準備（§6）、マシン ID の登録、`run.sh` / `nightly.sh` / `publish.sh`、systemd timer（方式 B）。
+8. （P1）**L3**: `run.sh` / `publish.sh` / `nightly.sh` / `l3.py` と systemd timer（方式 B）。固定マシンの準備（§6）と登録は `docs/bench-machine.md` の手順で行う。
 9. （P1）**可視化ページ**: gh-pages ブランチの `index.html` / `app.js`（§5.3）。マシンごとの線、基準比、変化点の表示。
 10. （P2）**reader（D）**: Step 4b 以降に足す。append → durable の遅延も Durable reader で取り直す。
 11. （P2）**soak（S）**: 週次の schedule を足す。
@@ -584,6 +556,6 @@ L3 の数値を信頼できるものにするための条件。`scripts/bench/ru
 - 固定マシンを用意できるか。できない場合、L3 を CodSpeed や Bencher のベアメタル runner で代替するか（自前ハーネスの JSON をそのまま渡せるか、無料枠の条件を含めて要確認）。
 - gh-pages 以外のブランチへの push まで ruleset で制限するか（§5.2。共同作業者が増えたら見直す）。
 - 方式 A（self-hosted runner）に移るか、移るならいつか。
-- L1 の閾値（3 %）と L3 の閾値（110 %、3·MAD）は、実際の揺れを数週間見てから決め直す。
+- L1 の閾値（3 %）と L3 の閾値（10 % かつ 3·MAD）は、実際の揺れを数週間見てから決め直す。
 - Linux 以外（macOS）のベンチ対応をいつ入れるか（入れるなら L3 とは別系列で、SyncMode::None のみ）。
 - io_uring / O_DIRECT（設計 §12）の導入後は、kernel の版を固定した L3 マシンが必須になる。

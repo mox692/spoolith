@@ -28,8 +28,8 @@ pub fn collect(dir: &Path) -> Value {
         "boost": boost(),
         "kernel": read("/proc/sys/kernel/osrelease"),
         "fs": mount.map(|m| json!({
+            // not the source: LVM volume names often contain the hostname
             "type": m.fstype,
-            "source": m.source,
             "options": m.options,
         })),
         "device": device,

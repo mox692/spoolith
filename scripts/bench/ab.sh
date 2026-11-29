@@ -12,6 +12,7 @@
 # The defaults keep I/O out of the comparison: only the `sync = none` cases, on tmpfs. Linux only,
 # like the benches.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
@@ -32,31 +33,15 @@ done
 ((${#positional[@]} >= 1 && ${#positional[@]} <= 2)) || usage
 base=${positional[0]} head=${positional[1]:-.}
 
-repo=$(git rev-parse --show-toplevel)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-
-# Prints the path of the throughput bench binary built from the sources in $1, using the
-# target directory $2.
-build() {
-  (cd "$1" && CARGO_TARGET_DIR=$2 cargo bench --locked --bench throughput --no-run \
-    --message-format=json-render-diagnostics) |
-    python3 -c '
-import json, sys
-for line in sys.stdin:
-    m = json.loads(line)
-    if m.get("reason") == "compiler-artifact" and m["target"]["name"] == "throughput" and m.get("executable"):
-        print(m["executable"])
-'
-}
 
 # Copies revision $1 to directory $2, or uses the working tree for `.`.
 checkout() {
   if [[ $1 == . ]]; then
     echo "$repo"
   else
-    mkdir -p "$2"
-    git -C "$repo" archive "$(git -C "$repo" rev-parse --verify "$1^{commit}")" | tar -x -C "$2"
+    extract_rev "$1" "$2"
     echo "$2"
   fi
 }
@@ -64,16 +49,9 @@ checkout() {
 echo "base: $base, head: $head; $rounds rounds of ${seconds}s per case, filter $filter, dir $dir" >&2
 base_src=$(checkout "$base" "$work/base")
 head_src=$(checkout "$head" "$work/head")
-for src in "$base_src" "$head_src"; do
-  # older versions of the bench take no options and write no JSON
-  [[ -f $src/benches/common/mod.rs ]] || {
-    echo "$src has no shared bench harness (benches/common); pick a newer revision" >&2
-    exit 1
-  }
-done
 # separate target directories, so building one does not invalidate the other
-base_bin=$(build "$base_src" "$work/target-base")
-head_bin=$(build "$head_src" "${CARGO_TARGET_DIR:-$repo/target}")
+base_bin=$(build_bench "$base_src" "$work/target-base" throughput)
+head_bin=$(build_bench "$head_src" "${CARGO_TARGET_DIR:-$repo/target}" throughput)
 [[ -n $base_bin && -n $head_bin ]] || { echo "could not build both versions" >&2; exit 1; }
 
 mkdir -p "$out"
