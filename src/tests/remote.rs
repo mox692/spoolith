@@ -7,7 +7,7 @@ use tokio::sync::oneshot;
 use tokio::task::{spawn_local, yield_now};
 
 use super::ring::{config, new_disk, open, runtime};
-use super::{MAX_PAYLOAD, Records, SimRing, payload};
+use super::{MAX_PAYLOAD, Records, SimRing, TEST_TIMEOUT, payload};
 use crate::config::Config;
 use crate::io::sim::{HeldReads, SimDisk, SimRng};
 use crate::reader::{ReaderKind, ReaderOptions, StartAt};
@@ -41,7 +41,7 @@ fn oldest(kind: ReaderKind, name: Option<&str>) -> ReaderOptions {
 }
 
 async fn within_timeout<T>(f: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(10), f)
+    tokio::time::timeout(TEST_TIMEOUT, f)
         .await
         .expect("timed out")
 }

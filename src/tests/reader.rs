@@ -4,12 +4,11 @@ use std::cell::RefCell;
 use std::pin::pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
 
 use tokio::task::{spawn_local, yield_now};
 
 use super::ring::{config, new_disk, open, runtime};
-use super::{MAX_PAYLOAD, Records, S, payload, read_to};
+use super::{MAX_PAYLOAD, Records, S, TEST_TIMEOUT, payload, read_to};
 use crate::reader::{LagPolicy, Reader, ReaderOptions, StartAt, Visibility};
 use crate::ring::{ReadError, Ring};
 
@@ -209,7 +208,7 @@ async fn collect_until_closed(mut reader: Reader, out: Rc<RefCell<Records>>) -> 
 }
 
 async fn within_timeout<T>(f: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(10), f)
+    tokio::time::timeout(TEST_TIMEOUT, f)
         .await
         .expect("timed out")
 }

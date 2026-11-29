@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::task::{spawn_local, yield_now};
 
 use super::ring::{config, new_disk, open, runtime};
-use super::{MAX_PAYLOAD, Records, S, payload, read_to};
+use super::{MAX_PAYLOAD, Records, S, TEST_TIMEOUT, payload, read_to};
 use crate::reader::{Reader, ReaderKind, ReaderOptions, StartAt, Visibility};
 use crate::ring::{AppendError, ReadError, Ring};
 
@@ -48,7 +48,7 @@ fn spawn_appender(
 
 /// Waits until the appender has appended `n` records and then makes no further progress
 async fn wait_for_stall(appended: &RefCell<Records>, n: usize) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(TEST_TIMEOUT, async {
         while appended.borrow().len() < n {
             yield_now().await;
         }
@@ -108,7 +108,7 @@ fn dropping_blocking_reader_releases_writer() {
         let (appended, appender) = spawn_appender(&ring, 12);
         wait_for_stall(&appended, 6).await;
         drop(reader);
-        tokio::time::timeout(Duration::from_secs(10), appender)
+        tokio::time::timeout(TEST_TIMEOUT, appender)
             .await
             .expect("the writer is still stalled")
             .unwrap()
@@ -134,7 +134,7 @@ fn lossy_reader_does_not_hold_the_writer() {
             .unwrap();
         // enough for tail to pass the reader
         let (appended, appender) = spawn_appender(&ring, 12);
-        tokio::time::timeout(Duration::from_secs(10), appender)
+        tokio::time::timeout(TEST_TIMEOUT, appender)
             .await
             .unwrap()
             .unwrap()

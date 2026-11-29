@@ -6,7 +6,7 @@ use tokio::sync::oneshot;
 use tokio::task::{spawn_local, yield_now};
 
 use super::ring::{config, new_disk, open, runtime};
-use super::{MAX_PAYLOAD, Records, SimRing, payload, read_to};
+use super::{MAX_PAYLOAD, Records, SimRing, TEST_TIMEOUT, payload, read_to};
 use crate::config::Config;
 use crate::frame::frame_len;
 use crate::io::sim::{SimDisk, SimRng};
@@ -15,7 +15,7 @@ use crate::remote::{Event, SubscribeOptions};
 use crate::ring::Ring;
 
 /// Long enough never to end a wait in these tests, unless they test it
-const LONG: Duration = Duration::from_secs(30);
+const LONG: Duration = TEST_TIMEOUT.saturating_mul(3);
 
 fn shutdown_config(timeout: Duration) -> Config {
     let mut cfg = config(2, 16, 1);
