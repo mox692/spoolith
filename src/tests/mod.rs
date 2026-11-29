@@ -1,9 +1,15 @@
 //! Integration tests (section 17, Steps 1-2). They use crate-internal types, so they live here rather than in `tests/`.
 
+mod blocking_reader;
+mod cold;
+mod cold_sim;
+mod commit;
 mod core_basic;
 mod crash_sim;
 mod file_backend;
+mod monitor;
 mod reader;
+mod remote;
 mod ring;
 
 use std::io;
@@ -202,4 +208,17 @@ impl SimRing {
             to,
         )
     }
+}
+
+/// Reads with `ready` + `read_with` until the reader reaches `end`. Reading from disk completes
+/// asynchronously, so a plain `read_with` loop can stop early
+pub(crate) async fn read_to(reader: &mut crate::reader::Reader, end: u64) -> Records {
+    let mut out = Vec::new();
+    while reader.position() < end {
+        reader.ready().await.unwrap();
+        while let Some(r) = reader.read_with(|r| (r.pos, r.data.to_vec())).unwrap() {
+            out.push(r);
+        }
+    }
+    out
 }

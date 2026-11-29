@@ -13,19 +13,25 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use tokio::sync::mpsc;
+
 use tokio::time::Instant;
 
+use crate::commit::{CommitSlot, CommitWake, commit_slots};
 use crate::config::Config;
 use crate::core::{self, HotRead, RecoveryInfo, RingCore};
 use crate::frame::{FRAME_HDR, frame_len};
-use crate::io::thread::{FileStorage, ThreadBackend};
-use crate::io::{IoBackend, Storage};
+use crate::io::thread::{FileStorage, ReadThreads, ThreadBackend};
+use crate::io::{ColdReads, IoBackend, Storage};
+use crate::monitor::RingMonitor;
+use crate::remote::{ControlReceiver, RingHandle, Subscribe, control_channel, serve};
 #[cfg(feature = "metrics")]
 use crate::stats::RingStats;
 use crate::stats::Stats;
@@ -44,6 +50,8 @@ pub struct Ring {
 #[must_use = "the driver must be run (e.g. `tokio::task::spawn_local(driver.run())`) for flushes to happen"]
 pub struct RingDriver {
     inner: Rc<Inner>,
+    /// Subscribe requests from `RingHandle`s. Dropped with the driver, which makes them fail.
+    control: ControlReceiver,
 }
 
 /// A record borrowed from the ring memory.
@@ -63,7 +71,8 @@ impl Record<'_> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppendError {
-    /// The runway is full until a flush completes. Only `try_append` returns this; `append` waits.
+    /// No room until a flush completes or a blocking reader moves on. Only `try_append` returns
+    /// this; `append` waits.
     Full,
     /// The payload is longer than `Ring::max_payload`.
     TooLarge,
@@ -89,8 +98,8 @@ impl std::error::Error for AppendError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadError {
-    /// The position is older than the memory window (`Ring::mem_low`). Reading from disk (cold
-    /// read, section 9.4) is not implemented yet.
+    /// The position is older than the memory window (`Ring::mem_low`): `Ring::read_hot` reads
+    /// only from memory, and a blocking reader cannot move there.
     NotInMemory { mem_low: u64 },
     /// The position is past the write position or not 8-byte aligned.
     InvalidPosition,
@@ -98,6 +107,10 @@ pub enum ReadError {
     Corrupt { pos: u64 },
     /// A `Reader` fell behind the memory window and skipped to `mem_low`.
     Lagged { skipped_bytes: u64 },
+    /// The ring is closed (or failed) and a `Reader` has read every record it will ever see.
+    Closed,
+    /// Reading from disk failed.
+    Io { kind: io::ErrorKind },
 }
 
 impl fmt::Display for ReadError {
@@ -111,6 +124,8 @@ impl fmt::Display for ReadError {
             ReadError::Lagged { skipped_bytes } => {
                 write!(f, "the reader lagged and skipped {skipped_bytes} bytes")
             }
+            ReadError::Closed => f.write_str("the ring is closed and every record has been read"),
+            ReadError::Io { kind } => write!(f, "reading from disk failed: {kind}"),
         }
     }
 }
@@ -150,6 +165,24 @@ pub(crate) struct Inner {
     flush_target: Cell<u64>,
     /// Woken when a flush completes or the state changes.
     waiters: WakerList,
+    /// Woken by an append or a state change.
+    append_waiters: WakerList,
+    /// Indexed like the reader slots of the header.
+    pub(crate) commits: RefCell<Vec<CommitSlot>>,
+    pub(crate) commit_wake: Arc<CommitWake>,
+    control: mpsc::UnboundedSender<Subscribe>,
+    /// Kept until every reader is gone, so that readers can read from disk after the ring closed.
+    pub(crate) cold_reads: Box<dyn ColdReads>,
+    pub(crate) cold_readahead: u32,
+    pub(crate) cold_max_inflight: u32,
+    /// Reads from disk in flight (or completed but not yet parsed), over all readers.
+    pub(crate) cold_inflight: Cell<u32>,
+    /// Readers waiting for `cold_inflight` to drop below `cold_max_inflight`.
+    pub(crate) cold_waiters: WakerList,
+    /// Number of readers waiting in `cold_waiters`.
+    pub(crate) cold_starved: Cell<u32>,
+    /// Segment-sized buffers for reading from disk, reused.
+    pub(crate) cold_bufs: RefCell<Vec<Box<[u8]>>>,
     stats: Stats,
 }
 
@@ -165,11 +198,22 @@ impl Ring {
 
     pub(crate) fn with_storage<S: Storage>(
         cfg: &Config,
+        storage: S,
+    ) -> io::Result<(Ring, RingDriver)> {
+        let reads = ReadThreads::spawn(&storage, cfg.io.cold_read_threads)?;
+        Ring::with_backends(cfg, storage, Box::new(reads))
+    }
+
+    pub(crate) fn with_backends<S: Storage>(
+        cfg: &Config,
         mut storage: S,
+        cold_reads: Box<dyn ColdReads>,
     ) -> io::Result<(Ring, RingDriver)> {
         let core = RingCore::open(&mut storage, cfg)?;
         let backend = ThreadBackend::spawn(storage, core.memory().clone())?;
         let durable = core.durable();
+        let commits = commit_slots(&core);
+        let (control_tx, control) = control_channel();
         let inner = Rc::new(Inner {
             core,
             backend: RefCell::new(Some(backend)),
@@ -185,13 +229,24 @@ impl Ring {
             driver_waker: Cell::new(None),
             flush_target: Cell::new(0),
             waiters: WakerList::default(),
+            append_waiters: WakerList::default(),
+            commits: RefCell::new(commits),
+            control: control_tx,
+            commit_wake: Arc::default(),
+            cold_reads,
+            cold_readahead: cfg.cold_readahead,
+            cold_max_inflight: cfg.cold_max_inflight,
+            cold_inflight: Cell::new(0),
+            cold_waiters: WakerList::default(),
+            cold_starved: Cell::new(0),
+            cold_bufs: RefCell::new(Vec::new()),
             stats: Stats::new(),
         });
         Ok((
             Ring {
                 inner: inner.clone(),
             },
-            RingDriver { inner },
+            RingDriver { inner, control },
         ))
     }
 
@@ -205,6 +260,10 @@ impl Ring {
                 if inner.core.write_pos() >= inner.kick_at.get() {
                     inner.kick();
                 }
+                // the first append wakes the readers; later ones see an empty list until they wait again
+                if inner.append_waiters.armed.get() {
+                    inner.append_waiters.wake_all();
+                }
                 Ok(pos)
             }
             Err(e) => Err(self.append_error(e)),
@@ -215,10 +274,12 @@ impl Ring {
     fn append_error(&self, e: core::AppendError) -> AppendError {
         let inner = &*self.inner;
         match e {
-            core::AppendError::Stall(_) => {
+            core::AppendError::Stall(core::Stall::Durability) => {
                 inner.request_flush(inner.core.write_pos());
                 AppendError::Full
             }
+            // a flush does not help; the reader wakes the writer when it reaches `reader_stall_at`
+            core::AppendError::Stall(core::Stall::Reader) => AppendError::Full,
             core::AppendError::TooLarge => AppendError::TooLarge,
             core::AppendError::Blocked => {
                 // appending could reuse the memory the closure is borrowing
@@ -234,7 +295,8 @@ impl Ring {
         }
     }
 
-    /// Appends a record and returns its position. If the runway is full, waits for a flush.
+    /// Appends a record and returns its position. If there is no room, waits for a flush or for
+    /// the blocking readers to move on.
     pub async fn append(&self, payload: &[u8]) -> Result<u64, AppendError> {
         let mut stalled = None;
         loop {
@@ -249,8 +311,14 @@ impl Ring {
             }
             stalled.get_or_insert_with(|| self.inner.stats.timer());
             let durable = self.inner.core.durable();
+            let on_reader = self.inner.core.reader_stall_at().is_some();
             Wait::new(self.inner.clone(), move |inner| {
-                (inner.core.durable() != durable || inner.state.get() != State::Open).then_some(())
+                let moved = if on_reader {
+                    inner.core.reader_stall_at().is_none()
+                } else {
+                    inner.core.durable() != durable
+                };
+                (moved || inner.state.get() != State::Open).then_some(())
             })
             .await;
         }
@@ -307,6 +375,18 @@ impl Ring {
         }
         let _guard = ReadGuard::new(&self.inner);
         Ok(self.inner.read_record(pos, write, f)?.1)
+    }
+
+    /// A handle that can be sent to other threads to subscribe to the ring.
+    pub fn handle(&self) -> RingHandle {
+        RingHandle::new(self.inner.control.clone(), self.monitor())
+    }
+
+    /// A handle that observes the positions of this ring from other threads.
+    pub fn monitor(&self) -> RingMonitor {
+        RingMonitor {
+            mirror: self.inner.core.mirror().clone(),
+        }
     }
 
     /// The next record is written here.
@@ -383,17 +463,26 @@ impl RingDriver {
     ///
     /// Data is flushed `flush_interval` after it was appended, or right away once
     /// `flush_threshold` bytes are waiting, a `flush` barrier waits, or an append stalls (section 7.1).
-    pub async fn run(self) -> io::Result<()> {
-        let inner = &*self.inner;
+    ///
+    /// It also serves `RingHandle::subscribe`, spawning a pump task per subscription with
+    /// `spawn_local`, so it must run in a `LocalRuntime` or a `LocalSet`.
+    pub async fn run(mut self) -> io::Result<()> {
+        let rc = self.inner.clone();
+        let inner = &*rc;
         let core = &inner.core;
         let mut sleep = Box::pin(tokio::time::sleep(Duration::ZERO));
         // the oldest data waiting to be flushed must be flushed by this time
         let mut deadline: Option<Instant> = None;
         // a failed flush is retried no earlier than this
         let mut retry_at: Option<Instant> = None;
+        // a changed commit must reach the disk by this time, even without data to flush
+        let mut commit_deadline: Option<Instant> = None;
+        let commit_wake = inner.commit_wake.clone();
         loop {
             // everything below is evaluated afresh, so earlier kicks are accounted for
             inner.kicked.set(false);
+            // armed before the commits are read, so a commit made after that wakes us
+            commit_wake.armed.store(true, Ordering::Release);
             let state = inner.state.get();
             match state {
                 State::Failed => return Err(inner.failure()),
@@ -404,6 +493,9 @@ impl RingDriver {
                 _ => {}
             }
             let now = Instant::now();
+            if inner.refresh_commits() && commit_deadline.is_none() {
+                commit_deadline = Some(after(now, inner.flush_interval));
+            }
             let pending = core.write_pos() - core.durable();
             if pending == 0 {
                 deadline = None;
@@ -413,7 +505,8 @@ impl RingDriver {
             let due = state == State::Closing
                 || inner.flush_target.get() > core.durable()
                 || pending > 0
-                    && (pending >= inner.flush_threshold || deadline.is_some_and(|d| d <= now));
+                    && (pending >= inner.flush_threshold || deadline.is_some_and(|d| d <= now))
+                || commit_deadline.is_some_and(|d| d <= now);
             let backoff = retry_at.is_some_and(|t| now < t);
             if due && !backoff {
                 if let Some(job) = core.prepare_flush() {
@@ -437,6 +530,8 @@ impl RingDriver {
                     match res {
                         Ok(_) => {
                             retry_at = None;
+                            // the header carried the commits
+                            commit_deadline = None;
                             // data appended during the flush arrived after `now`
                             deadline = Some(after(now, inner.flush_interval));
                         }
@@ -453,8 +548,13 @@ impl RingDriver {
                 debug_assert!(state != State::Closing, "closing with nothing to flush");
             }
 
-            // wait for a kick (an append crossing kick_at, a barrier, a stall, shutdown) or a timer
-            let wake_at = if backoff { retry_at } else { deadline };
+            // wait for a kick (an append crossing kick_at, a barrier, a stall, shutdown), a commit
+            // or a timer
+            let wake_at = if backoff {
+                retry_at
+            } else {
+                [deadline, commit_deadline].into_iter().flatten().min()
+            };
             inner.kick_at.set(match (backoff, pending) {
                 (true, _) => u64::MAX,
                 // the first append starts the deadline
@@ -464,8 +564,13 @@ impl RingDriver {
             if let Some(t) = wake_at {
                 sleep.as_mut().reset(t);
             }
+            let mut committed = pin!(commit_wake.notify.notified());
             poll_fn(|cx| {
-                if inner.kicked.get() {
+                if inner.kicked.get() || committed.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(());
+                }
+                if let Poll::Ready(Some(req)) = self.control.poll_recv(cx) {
+                    serve(&rc, req);
                     return Poll::Ready(());
                 }
                 if wake_at.is_some() && sleep.as_mut().poll(cx).is_ready() {
@@ -555,7 +660,7 @@ impl Inner {
             self.refresh_blocked();
             self.core.request_clean_shutdown();
             self.kick();
-            self.waiters.wake_all();
+            self.wake_state_change();
         }
     }
 
@@ -563,14 +668,35 @@ impl Inner {
         self.state.set(State::Closed);
         // no flush is in flight, so the I/O thread exits right away
         drop(self.backend.take());
-        self.waiters.wake_all();
+        self.wake_state_change();
     }
 
     fn fail(&self, err: io::Error) {
         self.failure.replace(Some(Arc::new(err)));
         self.state.set(State::Failed);
         self.refresh_blocked();
+        self.wake_state_change();
+    }
+
+    /// A blocking reader reached the position the writer is stalled on, or went away.
+    pub(crate) fn release_reader_stall(&self) {
+        self.core.clear_reader_stall();
         self.waiters.wake_all();
+    }
+
+    fn wake_state_change(&self) {
+        self.waiters.wake_all();
+        self.append_waiters.wake_all();
+    }
+
+    /// Appends are accepted, so the write position may still advance.
+    pub(crate) fn is_open(&self) -> bool {
+        self.state.get() == State::Open
+    }
+
+    /// The durable position may still advance (the ring is open or flushing what is left).
+    pub(crate) fn may_flush(&self) -> bool {
+        matches!(self.state.get(), State::Open | State::Closing)
     }
 
     fn failure(&self) -> io::Error {
@@ -601,15 +727,18 @@ impl Drop for ReadGuard<'_> {
     }
 }
 
-/// Wakers of the tasks waiting in `Wait`. Single-threaded, so no lock (section 7.4).
+/// Wakers of the tasks waiting in `Wait`. Single-threaded, so no lock.
 #[derive(Default)]
-struct WakerList {
+pub(crate) struct WakerList {
     slots: RefCell<Vec<Option<Waker>>>,
     free: RefCell<Vec<usize>>,
+    /// A waker may have been registered since the last `wake_all`. Lets the append path skip the
+    /// list with one load.
+    armed: Cell<bool>,
 }
 
 impl WakerList {
-    fn register(&self, key: &mut Option<usize>, waker: &Waker) {
+    pub(crate) fn register(&self, key: &mut Option<usize>, waker: &Waker) {
         let k = *key.get_or_insert_with(|| {
             self.free.borrow_mut().pop().unwrap_or_else(|| {
                 let mut slots = self.slots.borrow_mut();
@@ -621,14 +750,16 @@ impl WakerList {
             Some(w) if w.will_wake(waker) => {}
             slot => *slot = Some(waker.clone()),
         }
+        self.armed.set(true);
     }
 
-    fn remove(&self, key: usize) {
+    pub(crate) fn remove(&self, key: usize) {
         self.slots.borrow_mut()[key] = None;
         self.free.borrow_mut().push(key);
     }
 
-    fn wake_all(&self) {
+    pub(crate) fn wake_all(&self) {
+        self.armed.set(false);
         // take them first: waking must not happen while the list is borrowed
         let wakers: Vec<Waker> = self
             .slots
@@ -643,20 +774,35 @@ impl WakerList {
 }
 
 /// Resolves once `ready` returns `Some`. Checked again whenever a flush completes or the state
-/// changes.
-struct Wait<F> {
+/// changes (`Wait::new`), or whenever a record is appended or the state changes
+/// (`Wait::on_append`).
+pub(crate) struct Wait<F> {
     inner: Rc<Inner>,
+    list: fn(&Inner) -> &WakerList,
     key: Option<usize>,
     ready: F,
 }
 
 impl<F> Wait<F> {
-    fn new<T>(inner: Rc<Inner>, ready: F) -> Self
+    pub(crate) fn new<T>(inner: Rc<Inner>, ready: F) -> Self
     where
         F: FnMut(&Inner) -> Option<T>,
     {
         Wait {
             inner,
+            list: |inner| &inner.waiters,
+            key: None,
+            ready,
+        }
+    }
+
+    pub(crate) fn on_append<T>(inner: Rc<Inner>, ready: F) -> Self
+    where
+        F: FnMut(&Inner) -> Option<T>,
+    {
+        Wait {
+            inner,
+            list: |inner| &inner.append_waiters,
             key: None,
             ready,
         }
@@ -670,11 +816,11 @@ impl<T, F: FnMut(&Inner) -> Option<T> + Unpin> Future for Wait<F> {
         let this = self.get_mut();
         if let Some(v) = (this.ready)(&this.inner) {
             if let Some(k) = this.key.take() {
-                this.inner.waiters.remove(k);
+                (this.list)(&this.inner).remove(k);
             }
             return Poll::Ready(v);
         }
-        this.inner.waiters.register(&mut this.key, cx.waker());
+        (this.list)(&this.inner).register(&mut this.key, cx.waker());
         Poll::Pending
     }
 }
@@ -682,7 +828,7 @@ impl<T, F: FnMut(&Inner) -> Option<T> + Unpin> Future for Wait<F> {
 impl<F> Drop for Wait<F> {
     fn drop(&mut self) {
         if let Some(k) = self.key.take() {
-            self.inner.waiters.remove(k);
+            (self.list)(&self.inner).remove(k);
         }
     }
 }

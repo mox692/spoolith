@@ -35,6 +35,11 @@ pub struct Config {
     pub checksum: ChecksumMode,
     /// Number of segments before head to load into memory at startup (`<= M - 1`).
     pub warm_segments: u32,
+    /// Segments a reader behind the memory window reads ahead from disk (at least 1).
+    pub cold_readahead: u32,
+    /// Segments read from disk at once by all readers together (at least 1). Bounds the memory
+    /// used for reading from disk to about this many segments.
+    pub cold_max_inflight: u32,
 }
 
 impl Config {
@@ -54,6 +59,8 @@ impl Config {
             io: IoConfig::default(),
             checksum: ChecksumMode::None,
             warm_segments: 0,
+            cold_readahead: 4,
+            cold_max_inflight: 16,
         }
     }
 
@@ -76,6 +83,12 @@ impl Config {
         if u64::from(self.warm_segments) >= geo.mem_segs() {
             return Err(invalid("warm_segments must be <= M - 1"));
         }
+        if self.cold_readahead == 0 || self.cold_max_inflight == 0 || self.io.cold_read_threads == 0
+        {
+            return Err(invalid(
+                "cold_readahead, cold_max_inflight and io.cold_read_threads must be at least 1",
+            ));
+        }
         Ok(geo)
     }
 }
@@ -97,9 +110,21 @@ pub enum ChecksumMode {
     PerRecord,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct IoConfig {
     pub preallocate: Preallocate,
+    /// Threads that read from disk for readers behind the memory window (at least 1). They are
+    /// separate from the flush thread, so reading never delays a flush.
+    pub cold_read_threads: u32,
+}
+
+impl Default for IoConfig {
+    fn default() -> Self {
+        IoConfig {
+            preallocate: Preallocate::default(),
+            cold_read_threads: 2,
+        }
+    }
 }
 
 /// The preallocation method at creation (section 5.1).

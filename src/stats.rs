@@ -26,11 +26,13 @@ mod imp {
         /// Header bytes written, one header per completed flush.
         pub header_bytes: u64,
         pub flush_failures: u64,
-        /// Calls to `Ring::append` that waited for the runway.
+        /// Calls to `Ring::append` that had to wait: for a flush to free the runway, or for a
+        /// blocking reader to move on.
         pub stalls: u64,
         /// Total time those calls waited.
         pub stall_nanos: u64,
-        /// Times the driver woke up from waiting (appends kicking it, or a timer).
+        /// Times the driver woke up from waiting: an append kicking it, a commit, a remote
+        /// subscribe request, or a timer.
         pub driver_wakeups: u64,
         /// From submitting a flush to the I/O thread until it completed, in nanoseconds.
         pub flush_latency: Log2Histogram,

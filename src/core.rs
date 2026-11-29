@@ -3,13 +3,18 @@
 
 use std::cell::{Cell, RefCell};
 use std::io;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use crate::config::{ChecksumMode, Config};
 use crate::frame::{CorruptFrame, Frame, decode, frame_len, record_crc};
-use crate::header::{FLAG_CHECKSUM_PER_RECORD, FLAG_CLEAN_SHUTDOWN, Header, ReaderSlot};
+use crate::header::{
+    FLAG_CHECKSUM_PER_RECORD, FLAG_CLEAN_SHUTDOWN, Header, MAX_READERS, ReaderSlot,
+};
 use crate::io::{FlushJob, Storage};
 use crate::memory::RingMemory;
+use crate::monitor::Mirror;
 use crate::pos::Geometry;
 use crate::recovery::{self, Recovered};
 
@@ -26,6 +31,9 @@ pub(crate) enum AppendError {
 pub(crate) enum Stall {
     /// The runway is full (I2). Wait for a flush to complete.
     Durability,
+    /// Moving to the next segment would drop data a blocking reader has not read yet from the
+    /// memory window. Wait for the reader to reach `reader_stall_at`.
+    Reader,
 }
 
 impl From<Stall> for AppendError {
@@ -98,7 +106,8 @@ pub(crate) struct RingCore {
     next_seq: Cell<u64>,
     /// The header must be written even if there is no data.
     header_dirty: Cell<bool>,
-    /// If we restart with a larger R, perform one header-only flush before writing data (section 5.2).
+    /// Perform one header-only flush before writing data: after a restart with a larger R, or
+    /// after recovery dropped the last flush.
     header_only_first: Cell<bool>,
     readers: RefCell<Vec<ReaderSlot>>,
     flush_failures: Cell<u32>,
@@ -106,6 +115,12 @@ pub(crate) struct RingCore {
     /// Once everything is durable, write a header-only flush with CLEAN_SHUTDOWN (section 13).
     clean_requested: Cell<bool>,
     clean_written: Cell<bool>,
+    /// Positions of the blocking readers. A reader unregisters by dropping its `Rc`.
+    blocking_readers: RefCell<Vec<Weak<Cell<u64>>>>,
+    /// Set while the writer is stalled on a blocking reader: the position the readers must reach.
+    reader_stall_at: Cell<Option<u64>>,
+    /// The positions above, for other threads.
+    mirror: Arc<Mirror>,
 }
 
 impl RingCore {
@@ -170,13 +185,23 @@ impl RingCore {
             disk_tail: Cell::new(tail_floor),
             next_seq: Cell::new(header.seq + 1),
             header_dirty: Cell::new(false),
-            header_only_first: Cell::new(u64::from(header.runway_segments) < geo.runway_segs()),
+            // After dropping the last flush, its header is still the newest on disk. New data in
+            // its range could, torn by a crash, put back exactly its old content: the header would
+            // then pass its range_crc and bring back records that were dropped. So a newer header
+            // goes to disk before any data does.
+            header_only_first: Cell::new(
+                u64::from(header.runway_segments) < geo.runway_segs() || lost_bytes > 0,
+            ),
             readers: RefCell::new(readers),
             flush_failures: Cell::new(0),
             appends_blocked: Cell::new(false),
             clean_requested: Cell::new(false),
             clean_written: Cell::new(false),
+            blocking_readers: RefCell::new(Vec::new()),
+            reader_stall_at: Cell::new(None),
+            mirror: Arc::default(),
         };
+        core.publish_positions();
         core.recompute_limit();
         core
     }
@@ -198,6 +223,7 @@ impl RingCore {
         // referenced by neither the I/O backend (which reads only [durable, inflight_end)) nor any reader.
         unsafe { self.mem.write_frame(self.geo.mem_off(pos), crc, payload) };
         self.write.set(pos + need);
+        self.mirror.write.store(pos + need, Ordering::Relaxed);
         Ok(pos)
     }
 
@@ -210,6 +236,7 @@ impl RingCore {
         if need > self.geo.seg_size() {
             return Err(AppendError::TooLarge);
         }
+        self.reader_stall_at.set(None);
         self.recompute_limit();
         let w = self.write.get();
         if w + need <= self.limit.get() {
@@ -225,15 +252,22 @@ impl RingCore {
         if seg_end > budget {
             return Err(Stall::Durability.into());
         }
+        let mem_low = self.geo.mem_low(self.mem_valid_low, seg_end);
+        if mem_low > self.min_blocking_pos() {
+            self.reader_stall_at.set(Some(mem_low));
+            return Err(Stall::Reader.into());
+        }
         if w < seg_end {
             // SAFETY: [w, w + 8) is at or after write and within the current segment (by alignment the remainder is 0 or >= 8).
             unsafe { self.mem.write_end_marker(self.geo.mem_off(w)) };
         }
         self.write.set(seg_end);
+        self.mirror.write.store(seg_end, Ordering::Relaxed);
         self.seg_end.set(seg_end + self.geo.seg_size());
         self.tail.set(self.geo.tail(self.tail_floor, seg_end));
-        self.mem_low
-            .set(self.geo.mem_low(self.mem_valid_low, seg_end));
+        self.mem_low.set(mem_low);
+        self.mirror.tail.store(self.tail.get(), Ordering::Relaxed);
+        self.mirror.mem_low.store(mem_low, Ordering::Relaxed);
         self.recompute_limit();
         if seg_end + need > budget {
             // We moved but the record still does not fit (happens with R = 1). Stalling without
@@ -242,6 +276,48 @@ impl RingCore {
             return Err(Stall::Durability.into());
         }
         Ok(())
+    }
+
+    fn min_blocking_pos(&self) -> u64 {
+        let mut min = u64::MAX;
+        self.blocking_readers
+            .borrow_mut()
+            .retain(|r| match r.upgrade() {
+                Some(pos) => {
+                    min = min.min(pos.get());
+                    true
+                }
+                None => false,
+            });
+        min
+    }
+
+    /// Registers a blocking reader at `pos`, which must be at or after `mem_low`.
+    pub fn register_blocking_reader(&self, pos: &Rc<Cell<u64>>) {
+        debug_assert!(pos.get() >= self.mem_low.get());
+        self.blocking_readers.borrow_mut().push(Rc::downgrade(pos));
+    }
+
+    /// While the writer is stalled on a blocking reader: the position it is waiting for.
+    pub fn reader_stall_at(&self) -> Option<u64> {
+        self.reader_stall_at.get()
+    }
+
+    /// A blocking reader reached `reader_stall_at` (or went away); the writer may retry.
+    pub fn clear_reader_stall(&self) {
+        self.reader_stall_at.set(None);
+    }
+
+    fn publish_positions(&self) {
+        let m = &self.mirror;
+        m.write.store(self.write.get(), Ordering::Relaxed);
+        m.durable.store(self.durable.get(), Ordering::Relaxed);
+        m.tail.store(self.tail.get(), Ordering::Relaxed);
+        m.mem_low.store(self.mem_low.get(), Ordering::Relaxed);
+    }
+
+    pub fn mirror(&self) -> &Arc<Mirror> {
+        &self.mirror
     }
 
     fn recompute_limit(&self) {
@@ -336,6 +412,7 @@ impl RingCore {
                     "flush completed with an unexpected head"
                 );
                 self.durable.set(head);
+                self.mirror.durable.store(head, Ordering::Relaxed);
                 self.disk_tail.set(inflight.tail);
                 self.next_seq.set(self.next_seq.get() + 1);
                 self.header_only_first.set(false);
@@ -369,16 +446,25 @@ impl RingCore {
         // SAFETY: [pos, min(seg_end, write)) is already written, and a slot is reused only
         // when the writer moves segments (which does not happen inside f).
         let buf = unsafe { self.mem.slice(self.geo.mem_off(pos), len) };
+        Ok(match self.decode_at(pos, buf)? {
+            None => HotRead::SegmentEnd { next: seg_end },
+            Some(payload) => HotRead::Record {
+                next: pos + frame_len(payload.len()),
+                out: f(payload),
+            },
+        })
+    }
+
+    /// Decodes the frame at `pos`; `buf` holds the bytes from `pos` to the end of its segment.
+    /// Returns the payload, or None for a segment-end marker.
+    pub fn decode_at<'b>(&self, pos: u64, buf: &'b [u8]) -> Result<Option<&'b [u8]>, CorruptFrame> {
         match decode(buf)? {
-            Frame::End => Ok(HotRead::SegmentEnd { next: seg_end }),
+            Frame::End => Ok(None),
             Frame::Record { payload, crc } => {
                 if self.checksum && crc != record_crc(pos, payload) {
                     return Err(CorruptFrame);
                 }
-                Ok(HotRead::Record {
-                    next: pos + frame_len(payload.len()),
-                    out: f(payload),
-                })
+                Ok(Some(payload))
             }
         }
     }
@@ -420,6 +506,33 @@ impl RingCore {
         self.recovery_info
     }
 
+    /// The committed positions of the named readers, in header order.
+    pub fn reader_slots(&self) -> Vec<ReaderSlot> {
+        self.readers.borrow().clone()
+    }
+
+    /// Adds a named reader and returns its index, or None if the header has no room.
+    pub fn add_reader_slot(&self, slot: ReaderSlot) -> Option<usize> {
+        let mut readers = self.readers.borrow_mut();
+        if readers.len() == MAX_READERS {
+            return None;
+        }
+        readers.push(slot);
+        self.header_dirty.set(true);
+        Some(readers.len() - 1)
+    }
+
+    /// Sets the committed position written to the next header. Returns whether it changed.
+    pub fn set_committed(&self, index: usize, committed: u64) -> bool {
+        let slot = &mut self.readers.borrow_mut()[index];
+        if slot.committed == committed {
+            return false;
+        }
+        slot.committed = committed;
+        self.header_dirty.set(true);
+        true
+    }
+
     /// The tail of the on-disk header (`[disk_tail, durable)` is readable on disk).
     #[cfg(test)]
     pub fn disk_tail(&self) -> u64 {
@@ -459,5 +572,14 @@ impl RingCore {
             seg_end.min(durable + self.geo.runway_bytes())
         };
         assert_eq!(self.limit.get(), limit);
+        for r in self.blocking_readers.borrow().iter() {
+            if let Some(pos) = r.upgrade() {
+                assert!(
+                    pos.get() >= mem_low,
+                    "blocking reader at {} < mem_low={mem_low}",
+                    pos.get()
+                );
+            }
+        }
     }
 }

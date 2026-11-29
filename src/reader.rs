@@ -1,13 +1,21 @@
-//! Local readers on the ring thread (section 9.1, 9.2, 9.5).
+//! Local readers on the ring thread.
 //!
-//! Cold read (section 9.4) is not implemented yet, so a reader that falls behind the memory
-//! window gets `Lagged` and skips to `mem_low`, even though the data is still on disk.
+//! A lossy reader behind the memory window reads from disk, and gets `Lagged` only once it is
+//! behind `tail`. A blocking reader still holds the writer at the memory window rather than at
+//! the disk, so it never reads from disk.
 
+use std::cell::Cell;
 use std::fmt;
+use std::future::poll_fn;
+use std::io;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 
+use crate::cold::{ColdCursor, ColdRead};
+use crate::commit::{Claim, CommitHandle, encode_name};
+use crate::config::invalid;
 use crate::frame::FRAME_HDR;
-use crate::ring::{Inner, ReadError, ReadGuard, Record, Ring};
+use crate::ring::{Inner, ReadError, ReadGuard, Record, Ring, Wait};
 
 /// How far a reader can read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -19,61 +27,146 @@ pub enum Visibility {
     Durable,
 }
 
+/// What happens when the writer needs the memory a reader has not read yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReaderKind {
+    /// The writer goes on; the next read returns `Lagged` and the reader skips ahead (like a
+    /// tokio broadcast receiver).
+    #[default]
+    Lossy,
+    /// The writer waits for the reader (queue semantics): it does not move to a segment that
+    /// would drop unread records from the memory window. A reader that is not read stops the
+    /// writer.
+    Blocking,
+}
+
 /// Where a new reader starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StartAt {
-    /// The oldest record in the memory window (`Ring::mem_low`).
+    /// The oldest readable record (`Ring::tail`). For a blocking reader, the oldest record in
+    /// the memory window (`Ring::mem_low`).
     Oldest,
     /// The write position: only records appended from now on.
     #[default]
     Latest,
+    /// The committed position of the named reader, which survives restarts (at-least-once
+    /// delivery). `Oldest` if the name has never been used.
+    Committed,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReaderOptions {
+    pub kind: ReaderKind,
     pub visibility: Visibility,
     pub start: StartAt,
+    /// Gives the reader a committed position that is persisted in the ring file
+    /// (`Reader::commit_handle`). 1 to 32 bytes without NUL; at most 64 names per ring, and one
+    /// live reader per name.
+    pub name: Option<String>,
 }
 
 /// A cursor over the records of a ring, used on the ring thread. !Send.
 ///
-/// It never holds back the writer: when the writer reuses the memory the reader has not read yet,
-/// the next read returns `Lagged` and the reader resumes at `mem_low` (`Lossy`, section 9.2). A
-/// reader does not keep the ring open, and still works after the ring is closed.
+/// See `ReaderKind` for how it interacts with the writer. A reader does not keep the ring open,
+/// and still works after the ring is closed.
 pub struct Reader {
     inner: Rc<Inner>,
-    pos: u64,
+    /// Shared with the writer for a blocking reader.
+    pos: Rc<Cell<u64>>,
+    kind: ReaderKind,
     visibility: Visibility,
+    /// The commit slot of a named reader.
+    commit: Option<Claim>,
+    /// While the reader is behind the memory window.
+    cold: Option<ColdCursor>,
 }
 
 impl Ring {
-    /// Creates a reader.
-    pub fn reader(&self, opts: ReaderOptions) -> Reader {
-        let core = &self.inner.core;
-        let pos = match opts.start {
-            StartAt::Oldest => core.mem_low(),
-            StartAt::Latest => core.write_pos(),
-        };
-        Reader {
-            inner: self.inner.clone(),
-            pos,
-            visibility: opts.visibility,
-        }
+    /// Creates a reader. Fails with `InvalidInput` if the name is invalid, already used by a
+    /// live reader, or there are too many names, or `StartAt::Committed` is used without a name.
+    ///
+    /// A blocking reader cannot start before the memory window yet: if its committed position
+    /// is older, it fails with `NotFound`.
+    pub fn reader(&self, opts: ReaderOptions) -> io::Result<Reader> {
+        new_reader(&self.inner, opts)
     }
+}
+
+pub(crate) fn new_reader(inner: &Rc<Inner>, opts: ReaderOptions) -> io::Result<Reader> {
+    let core = &inner.core;
+    let name = opts.name.as_deref().map(encode_name).transpose()?;
+    // a blocking reader holds the writer at the memory window, so it must start inside it
+    let oldest = match opts.kind {
+        ReaderKind::Lossy => core.tail(),
+        ReaderKind::Blocking => core.mem_low(),
+    };
+    let pos = match opts.start {
+        StartAt::Oldest => oldest,
+        StartAt::Latest => core.write_pos(),
+        StartAt::Committed => {
+            let name = name
+                .as_ref()
+                .ok_or_else(|| invalid("StartAt::Committed needs a reader name"))?;
+            inner
+                .committed(name)
+                .map_or(oldest, |c| c.min(core.write_pos()))
+        }
+    };
+    if !pos.is_multiple_of(FRAME_HDR) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the committed position is not a record boundary",
+        ));
+    }
+    if opts.kind == ReaderKind::Blocking && pos < core.mem_low() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the committed position is older than the memory window",
+        ));
+    }
+    let commit = name
+        .map(|name| inner.claim_commit_slot(&name, pos))
+        .transpose()?;
+    let pos = Rc::new(Cell::new(pos));
+    if opts.kind == ReaderKind::Blocking {
+        core.register_blocking_reader(&pos);
+    }
+    Ok(Reader {
+        inner: inner.clone(),
+        pos,
+        kind: opts.kind,
+        visibility: opts.visibility,
+        commit,
+        cold: None,
+    })
 }
 
 impl Reader {
     /// Reads the next record and passes it to `f`. Returns `Ok(None)` if there is nothing more
-    /// to read yet. `f` must not append to the ring (it panics).
+    /// to read yet, which includes waiting for the next segment to be read from disk (`ready`
+    /// waits for both). `f` must not append to the ring (it panics).
     pub fn read_with<R>(
         &mut self,
         f: impl FnOnce(Record<'_>) -> R,
     ) -> Result<Option<R>, ReadError> {
         self.check_lag()?;
+        let start = self.pos.get();
+        while self.pos.get() < self.inner.core.mem_low() {
+            match self.read_cold().map_err(|e| self.lagged_since(start, e))? {
+                Cold::Record { len, next } => {
+                    let out = f(self.cold_record(len));
+                    self.set_pos(next);
+                    return Ok(Some(out));
+                }
+                Cold::Moved => {}
+                Cold::Pending => return Ok(None),
+            }
+        }
+        self.cold = None;
         let end = self.end();
         let _guard = ReadGuard::new(&self.inner);
-        let (pos, out) = self.inner.read_record(self.pos, end, f)?;
-        self.pos = pos;
+        let (pos, out) = self.inner.read_record(self.pos.get(), end, f)?;
+        self.set_pos(pos);
         Ok(out)
     }
 
@@ -87,17 +180,36 @@ impl Reader {
         mut f: impl FnMut(Record<'_>),
     ) -> Result<usize, ReadError> {
         self.check_lag()?;
+        let start = self.pos.get();
+        let (mut count, mut bytes) = (0, 0);
+        while self.pos.get() < self.inner.core.mem_low() {
+            match self.read_cold() {
+                Ok(Cold::Record { len, next }) => {
+                    bytes += len;
+                    f(self.cold_record(len));
+                    self.set_pos(next);
+                    count += 1;
+                    if bytes >= max_bytes {
+                        return Ok(count);
+                    }
+                }
+                Ok(Cold::Moved) => {}
+                Ok(Cold::Pending) => return Ok(count),
+                Err(e) if count == 0 => return Err(self.lagged_since(start, e)),
+                Err(_) => return Ok(count),
+            }
+        }
+        self.cold = None;
         let end = self.end();
         let _guard = ReadGuard::new(&self.inner);
-        let (mut count, mut bytes) = (0, 0);
         loop {
-            let read = self.inner.read_record(self.pos, end, |r| {
+            let read = self.inner.read_record(self.pos.get(), end, |r| {
                 bytes += r.data.len();
                 f(r)
             });
             match read {
                 Ok((pos, out)) => {
-                    self.pos = pos;
+                    self.set_pos(pos);
                     if out.is_none() {
                         break;
                     }
@@ -113,20 +225,145 @@ impl Reader {
         Ok(count)
     }
 
+    /// Waits until there may be something to read: a record, or a `Lagged` error. It can resolve
+    /// with nothing to read (`read_with` then returns `Ok(None)`), for example when the writer
+    /// moved to the next segment. Returns `Err(Closed)` once every record has been read and no
+    /// more will come.
+    pub async fn ready(&mut self) -> Result<(), ReadError> {
+        let (pos, visibility) = (self.pos.get(), self.visibility);
+        if self.is_cold(pos) {
+            let cold = self.cold_cursor();
+            poll_fn(|cx| cold.poll_ready(pos, cx)).await;
+            return Ok(());
+        }
+        let ready = move |inner: &Inner| {
+            let core = &inner.core;
+            let (end, more) = match visibility {
+                Visibility::Written => (core.write_pos(), inner.is_open()),
+                Visibility::Durable => (core.durable(), inner.may_flush()),
+            };
+            if pos < core.mem_low() || pos < end {
+                Some(Ok(()))
+            } else if !more {
+                Some(Err(ReadError::Closed))
+            } else {
+                None
+            }
+        };
+        let inner = self.inner.clone();
+        match visibility {
+            Visibility::Written => Wait::on_append(inner, ready).await,
+            Visibility::Durable => Wait::new(inner, ready).await,
+        }
+    }
+
+    /// The handle that commits this reader's position, if it has a name.
+    pub fn commit_handle(&self) -> Option<CommitHandle> {
+        self.commit.as_ref().map(|c| c.handle.clone())
+    }
+
     /// The position of the next record to read.
     pub fn position(&self) -> u64 {
-        self.pos
+        self.pos.get()
     }
 
     /// Moves to `pos`, which must be a record boundary: a position returned by `append`, a
-    /// `Record::next_pos`, or `mem_low`. A position older than the memory window makes the next
-    /// read return `Lagged`.
+    /// `Record::next_pos`, `tail` or `mem_low`. For a lossy reader, a position older than `tail`
+    /// makes the next read return `Lagged`; a blocking reader rejects a position older than the
+    /// memory window with `NotInMemory`.
     pub fn seek(&mut self, pos: u64) -> Result<(), ReadError> {
-        if pos > self.inner.core.write_pos() || !pos.is_multiple_of(FRAME_HDR) {
+        let core = &self.inner.core;
+        if pos > core.write_pos() || !pos.is_multiple_of(FRAME_HDR) {
             return Err(ReadError::InvalidPosition);
         }
-        self.pos = pos;
+        if self.kind == ReaderKind::Blocking && pos < core.mem_low() {
+            return Err(ReadError::NotInMemory {
+                mem_low: core.mem_low(),
+            });
+        }
+        self.cold = None;
+        self.set_pos(pos);
         Ok(())
+    }
+
+    /// The reader reads `pos` from disk.
+    fn is_cold(&self, pos: u64) -> bool {
+        let core = &self.inner.core;
+        pos < core.mem_low()
+            && (pos >= core.tail() || self.cold.as_ref().is_some_and(|c| c.holds(pos)))
+    }
+
+    fn cold_cursor(&mut self) -> &mut ColdCursor {
+        let pos = self.pos.get();
+        self.cold
+            .get_or_insert_with(|| ColdCursor::new(&self.inner, pos))
+    }
+
+    /// One step in the cold range (`pos < mem_low`, after `check_lag`).
+    fn read_cold(&mut self) -> Result<Cold, ReadError> {
+        debug_assert_eq!(
+            self.kind,
+            ReaderKind::Lossy,
+            "a blocking reader read from disk"
+        );
+        let pos = self.pos.get();
+        match self.cold_cursor().next(pos) {
+            Err(e) => {
+                // the next read retries from the position
+                self.cold = None;
+                Err(e)
+            }
+            Ok(ColdRead::Overwritten) => {
+                self.cold = None;
+                Err(self
+                    .check_lag()
+                    .expect_err("an overwritten chunk is behind tail"))
+            }
+            Ok(ColdRead::SegmentEnd { next }) => {
+                self.set_pos(next);
+                Ok(Cold::Moved)
+            }
+            Ok(ColdRead::Pending) => Ok(Cold::Pending),
+            Ok(ColdRead::Record { len, next }) => Ok(Cold::Record { len, next }),
+        }
+    }
+
+    /// `Lagged` counts from where the caller last saw the reader, before it stepped over any
+    /// segment-end marker.
+    fn lagged_since(&self, start: u64, e: ReadError) -> ReadError {
+        match e {
+            ReadError::Lagged { .. } => ReadError::Lagged {
+                skipped_bytes: self.pos.get() - start,
+            },
+            e => e,
+        }
+    }
+
+    /// The record at the position, which `read_cold` just returned.
+    fn cold_record(&self, len: usize) -> Record<'_> {
+        let pos = self.pos.get();
+        let data = self
+            .cold
+            .as_ref()
+            .expect("reading from disk")
+            .payload(pos, len);
+        Record { pos, data }
+    }
+
+    fn set_pos(&self, pos: u64) {
+        self.pos.set(pos);
+        if let Some(c) = &self.commit {
+            c.pos.store(pos, Ordering::Relaxed);
+        }
+        if self.kind == ReaderKind::Blocking
+            && self
+                .inner
+                .core
+                .reader_stall_at()
+                .is_some_and(|at| pos >= at)
+        {
+            self.inner.release_reader_stall();
+        }
     }
 
     fn end(&self) -> u64 {
@@ -136,22 +373,50 @@ impl Reader {
         }
     }
 
+    /// A lossy reader behind `tail` skips to it, unless it is finishing a chunk it already read.
     fn check_lag(&mut self) -> Result<(), ReadError> {
-        let mem_low = self.inner.core.mem_low();
-        if self.pos < mem_low {
-            let skipped_bytes = mem_low - self.pos;
-            self.pos = mem_low;
-            return Err(ReadError::Lagged { skipped_bytes });
+        let tail = self.inner.core.tail();
+        let pos = self.pos.get();
+        if pos < tail && !self.cold.as_ref().is_some_and(|c| c.holds(pos)) {
+            debug_assert_eq!(self.kind, ReaderKind::Lossy, "a blocking reader lagged");
+            self.cold = None;
+            self.set_pos(tail);
+            return Err(ReadError::Lagged {
+                skipped_bytes: tail - pos,
+            });
         }
         Ok(())
     }
 }
 
+enum Cold {
+    Record {
+        len: usize,
+        next: u64,
+    },
+    /// Moved past a segment end; read on.
+    Moved,
+    Pending,
+}
+
 impl fmt::Debug for Reader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Reader")
-            .field("pos", &self.pos)
+            .field("pos", &self.pos.get())
+            .field("kind", &self.kind)
             .field("visibility", &self.visibility)
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        if let Some(c) = &self.commit {
+            self.inner.release_commit_slot(c.index);
+        }
+        // the writer may be stalled on this reader alone
+        if self.kind == ReaderKind::Blocking && self.inner.core.reader_stall_at().is_some() {
+            self.inner.release_reader_stall();
+        }
     }
 }

@@ -1,0 +1,234 @@
+//! Remote readers: subscriptions consumed from another thread.
+
+use std::io;
+use std::time::Duration;
+
+use tokio::sync::oneshot;
+use tokio::task::{spawn_local, yield_now};
+
+use super::ring::{config, new_disk, open, runtime};
+use super::{MAX_PAYLOAD, Records, SimRing, payload};
+use crate::config::Config;
+use crate::io::sim::{SimDisk, SimRng};
+use crate::reader::{ReaderKind, ReaderOptions, StartAt};
+use crate::remote::{Event, RingHandle, SubscribeOptions, Subscription};
+use crate::ring::{AppendError, Ring};
+
+const _: () = {
+    const fn send<T: Send>() {}
+    send::<RingHandle>();
+    send::<Subscription>();
+};
+
+fn with_ring<T>(cfg: &Config, disk: &SimDisk, f: impl AsyncFnOnce(&Ring) -> T) -> T {
+    runtime().block_on(async {
+        let (ring, driver) = open(cfg, disk);
+        let driver = spawn_local(driver.run());
+        let out = f(&ring).await;
+        ring.shutdown().await.unwrap();
+        driver.await.unwrap().unwrap();
+        out
+    })
+}
+
+fn oldest(kind: ReaderKind, name: Option<&str>) -> ReaderOptions {
+    ReaderOptions {
+        kind,
+        start: StartAt::Oldest,
+        name: name.map(Into::into),
+        ..Default::default()
+    }
+}
+
+async fn within_timeout<T>(f: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), f)
+        .await
+        .expect("timed out")
+}
+
+/// Receives `count` records, committing each batch. Returns the records and the size of each
+/// batch
+async fn consume(sub: &mut Subscription, count: usize) -> (Records, Vec<usize>) {
+    let (mut records, mut sizes) = (Vec::new(), Vec::new());
+    while records.len() < count {
+        let event = sub.recv().await.expect("the subscription ended early");
+        match event {
+            Event::Data(batch) => {
+                sizes.push(batch.records().map(|r| r.data.len()).sum());
+                records.extend(batch.records().map(|r| (r.pos, r.data.to_vec())));
+                sub.commit(batch.end_pos());
+            }
+            e => panic!("unexpected {e:?}"),
+        }
+    }
+    (records, sizes)
+}
+
+/// A consumer on its own thread and runtime receives every record in order, and its commit is
+/// persisted. The ring shuts down only after the last commit: a commit made after the shutdown
+/// header is written is lost
+#[test]
+fn consumer_on_another_thread() {
+    let mut cfg = config(4, 11, 2);
+    cfg.flush_interval = Duration::from_millis(5);
+    let disk = new_disk(&cfg);
+    let mut oracle = Vec::new();
+    let (records, sizes) = with_ring(&cfg, &disk, async |ring| {
+        let handle = ring.handle();
+        let (done_tx, done) = oneshot::channel();
+        let (ended_tx, ended) = oneshot::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let mut sub = handle
+                    .subscribe(SubscribeOptions {
+                        reader: oldest(ReaderKind::Lossy, Some("remote")),
+                        max_batch_bytes: 1000,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                done_tx.send(consume(&mut sub, 40).await).unwrap();
+                // the subscription ends once the ring is closed and everything is delivered
+                ended_tx.send(sub.recv().await.is_none()).unwrap();
+            });
+        });
+        for i in 0..40 {
+            let p = payload(i, 100 + i as usize * 7);
+            oracle.push((ring.append(&p).await.unwrap(), p));
+            if i % 5 == 0 {
+                yield_now().await;
+            }
+        }
+        let out = within_timeout(done).await.unwrap();
+        ring.shutdown().await.unwrap();
+        assert!(within_timeout(ended).await.unwrap());
+        out
+    });
+    assert_eq!(records, oracle);
+    assert!(sizes.iter().all(|&n| n < 1000 + 400), "{sizes:?}");
+    assert!(sizes.len() > 1);
+
+    let ring = SimRing::open(cfg, disk.crash(&mut SimRng::new(0))).unwrap();
+    let end = oracle.last().unwrap().0 + crate::frame::frame_len(oracle.last().unwrap().1.len());
+    assert_eq!(ring.core.reader_slots()[0].committed, end);
+}
+
+/// A blocking subscription whose consumer does not receive holds back the writer
+#[test]
+fn slow_consumer_holds_back_blocking_reader() {
+    let cfg = config(2, 7, 1);
+    let disk = new_disk(&cfg);
+    with_ring(&cfg, &disk, async |ring| {
+        let mut sub = ring
+            .handle()
+            .subscribe(SubscribeOptions {
+                reader: oldest(ReaderKind::Blocking, None),
+                max_batch_bytes: 1,
+                capacity: 1,
+            })
+            .await
+            .unwrap();
+        let writer = spawn_local({
+            let ring = ring.clone();
+            async move {
+                for i in 0..8 {
+                    ring.append(&payload(i, MAX_PAYLOAD)).await?;
+                }
+                Ok::<_, AppendError>(())
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // one batch in the channel, one held by the pump, and the writer one segment ahead
+        assert!(!writer.is_finished());
+        assert!(ring.write_pos() <= 4 * 4096, "write={}", ring.write_pos());
+
+        let mut got = 0;
+        while got < 8 {
+            match within_timeout(sub.recv()).await.unwrap() {
+                Event::Data(batch) => got += batch.len(),
+                e => panic!("unexpected {e:?}"),
+            }
+        }
+        within_timeout(writer).await.unwrap().unwrap();
+    });
+}
+
+/// A lossy subscription whose consumer does not keep up gets `Lagged`
+#[test]
+fn slow_consumer_lags_lossy_reader() {
+    let cfg = config(2, 7, 1);
+    let disk = new_disk(&cfg);
+    with_ring(&cfg, &disk, async |ring| {
+        let mut sub = ring
+            .handle()
+            .subscribe(SubscribeOptions {
+                reader: oldest(ReaderKind::Lossy, None),
+                max_batch_bytes: 1,
+                capacity: 1,
+            })
+            .await
+            .unwrap();
+        for i in 0..8 {
+            ring.append(&payload(i, MAX_PAYLOAD)).await.unwrap();
+        }
+        let mut lagged = false;
+        while !lagged {
+            match within_timeout(sub.recv()).await.unwrap() {
+                Event::Data(_) => {}
+                Event::Lagged { skipped_bytes } => {
+                    assert!(skipped_bytes > 0);
+                    lagged = true;
+                }
+                e => panic!("unexpected {e:?}"),
+            }
+        }
+    });
+}
+
+/// Dropping a subscription stops its pump, even while it waits for records, and frees the name
+#[test]
+fn dropped_subscription_frees_the_name() {
+    let cfg = config(4, 11, 2);
+    let disk = new_disk(&cfg);
+    with_ring(&cfg, &disk, async |ring| {
+        let opts = SubscribeOptions {
+            reader: oldest(ReaderKind::Lossy, Some("once")),
+            ..Default::default()
+        };
+        let sub = ring.handle().subscribe(opts.clone()).await.unwrap();
+        let err = ring.handle().subscribe(opts.clone()).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        drop(sub);
+        within_timeout(async {
+            while ring.handle().subscribe(opts.clone()).await.is_err() {
+                yield_now().await;
+            }
+        })
+        .await;
+    });
+}
+
+#[test]
+fn subscribe_fails_after_the_driver_stops() {
+    let cfg = config(4, 11, 2);
+    let disk = new_disk(&cfg);
+    let handle = with_ring(&cfg, &disk, async |ring| {
+        let bad = SubscribeOptions {
+            capacity: 0,
+            ..Default::default()
+        };
+        let err = ring.handle().subscribe(bad).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        ring.handle()
+    });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let err = rt
+        .block_on(handle.subscribe(SubscribeOptions::default()))
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+}
