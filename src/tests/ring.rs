@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::runtime::{Builder, LocalOptions, LocalRuntime};
 use tokio::task::spawn_local;
 
-use super::{MAX_PAYLOAD, Records, S, SimRing, payload, records_in, small_config};
+use super::{MAX_PAYLOAD, Records, S, SimRing, TEST_TIMEOUT, payload, records_in, small_config};
 use crate::config::{ChecksumMode, Config};
 use crate::header::FLAG_CHECKSUM_PER_RECORD;
 use crate::io::sim::{SimDisk, SimRng};
@@ -73,7 +73,7 @@ async fn wait_until(mut cond: impl FnMut() -> bool) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(10), wait)
+    tokio::time::timeout(TEST_TIMEOUT, wait)
         .await
         .expect("timed out");
 }

@@ -7,7 +7,7 @@ use std::task::{Context, Poll, Waker};
 use tokio::task::spawn_local;
 
 use super::ring::{config, new_disk, runtime};
-use super::{MAX_PAYLOAD, Records, S, payload, read_to};
+use super::{MAX_PAYLOAD, Records, S, TEST_TIMEOUT, payload, read_to};
 use crate::config::Config;
 use crate::io::sim::{HeldReads, SimDisk};
 use crate::reader::{LagPolicy, Reader, ReaderOptions, StartAt};
@@ -120,7 +120,7 @@ fn max_inflight_is_shared_fairly() {
         reads.run_all();
         assert_eq!(read_one(&mut a), Ok(Some(oracle[0].clone())));
         assert_eq!(reads.len(), 0, "a refilled the room c waits for");
-        let first = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let first = tokio::time::timeout(TEST_TIMEOUT, async {
             while !c_task.is_finished() {
                 reads.run_all();
                 tokio::task::yield_now().await;
@@ -305,7 +305,7 @@ fn shutdown_wakes_readers_waiting_for_room() {
         tokio::task::yield_now().await;
         assert!(!waiting.is_finished());
         ring.shutdown().await.unwrap();
-        let res = tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+        let res = tokio::time::timeout(TEST_TIMEOUT, waiting)
             .await
             .expect("not woken")
             .unwrap();
