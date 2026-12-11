@@ -45,7 +45,7 @@ fn viewer_options() -> ReaderOptions {
         start: StartAt::Latest,
         // old records are useless to a viewer
         lag_policy: LagPolicy::Latest,
-        name: None,
+        ..Default::default()
     }
 }
 

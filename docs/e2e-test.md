@@ -16,7 +16,7 @@ Status: Draft / 2026-11-29 作成
 - **周回のバグは、大量のデータより小さい ring で探す**。64 KiB の ring なら、54 MiB を 0.4 秒で流すだけで 863 周する。3〜4 分の soak は、時間に依存する挙動と、位置が 4 GiB（u32 の範囲）を超えた後の確認に使う。release build は約 2.6 GiB/s で書けるので、**soak にはレート制限が必須**。制限しないと 4 分で約 600 GiB 書く。
 - **overwrite のテストは 2 種類に分ける**。結果を正確に予測できる**決定的なテスト**（`LagPolicy` ごとに、どこまで捨てるか）と、writer と cold read を実際に競合させる**競合テスト**（§3 の C）。
 - **狙った状況が本当に起きたことも検査する**（§2.5）。検査しないと、cold read が一度も走らなくてもテストは通ってしまう。
-- **プロトタイプで crate 側の課題が 4 つ見つかった**（§1.2）。課題 1 は、**再起動すると未 commit のレコードがエラーなしで失われる**というデータ欠損。**4 つとも、テストを作り始める前に直した**（§7 の T0。課題 1 は、欠損を通知する (a) まで）。
+- **プロトタイプで crate 側の課題が 4 つ見つかった**（§1.2）。課題 1 は、**再起動すると未 commit のレコードがエラーなしで失われる**というデータ欠損。**4 つとも、テストを作り始める前に直した**（§7 の T0。課題 1 は、T0 で欠損を通知し、T3d で防ぐ option `retain_uncommitted` を加えた）。
 
 ---
 
@@ -47,7 +47,7 @@ Status: Draft / 2026-11-29 作成
 
 ### 1.2 プロトタイプで見つかった課題
 
-4 つとも T0 で修正済み（課題 1 は、欠損を通知する (a) まで）。以下の手順と結果は修正前のもの。課題 1 はデータ欠損で、課題 2 と 3 では shutdown が遅れ、2 では再配送も起きる。課題 4 は `design.md` の式どおりの挙動だが、`Lagged` で報告はされるものの、まだ読めるデータを捨てるので、式から直す。
+4 つとも T0 で修正済み（課題 1 は、T0a で欠損を通知し、T3d で防ぐ option を加えた）。以下の手順と結果は修正前のもの。課題 1 はデータ欠損で、課題 2 と 3 では shutdown が遅れ、2 では再配送も起きる。課題 4 は `design.md` の式どおりの挙動だが、`Lagged` で報告はされるものの、まだ読めるデータを捨てるので、式から直す。
 
 #### 課題 1: 再起動すると、未 commit のレコードがエラーなしで失われる（データ欠損）
 
@@ -61,7 +61,7 @@ Status: Draft / 2026-11-29 作成
 - **対応案**:
   - (a) 最低限: 下限の clamp をやめて、再起動後も `NotFound` / `Lagged` になるようにする。欠損は防げないが、気づけるようになる。`ec08ab5` のコピーで試すと、上の 6 通り（D 3 種類 × 止め方 2 種類）すべてで、再購読が「commit 位置が tail より古い」というエラーになった（Lossy は試していない）。
   - (b) 欠損自体を防ぐ: 名前付きの Blocking reader では、`pos` ではなく commit 位置で tail を止める（§9.8 の option）。再起動から再購読までの間や、購読が切れている間も止めるには、reader がいなくても tail を止める仕組みが要る。今のヘッダには `kind` がないので、フォーマットの検討も必要。
-  - (a) を T0a で入れる。(b) を採用するかは別に決める（§8、T3d）。
+  - (a) は T0a で入れた。(b) は T3d で、reader ごとに選ぶ option `retain_uncommitted` として入れた（`design.md` §9.10）。デフォルトでは今も (a) の動作になる。
 
 #### 課題 2: まとめて commit する uploader がいると、shutdown が timeout まで待ち、最後の commit が残らない
 
@@ -339,7 +339,7 @@ disk に書き出す目的は再起動しても続きから処理できること
 | ケース | 内容 | 判定 | 優先度 |
 |---|---|---|---|
 | D1 正常な再起動 | B を 5 世代以上繰り返す。世代ごとに同じ名前の `StartAt::Committed` で再開する。`linger` と十分な `shutdown_timeout` を設定する | 全世代を合わせた受信が入力と一致し、**重複もない**（どの世代でも、shutdown までに全件 commit されるため） | P0 |
-| D2 未 commit のまま再起動 | 受信済み、未 commit の batch がある状態で止める。止め方は、`shutdown_timeout` が切れる正常な shutdown と、runtime の drop（crash 相当）の 2 通り。writer が一周分先で止まっている場合と、そうでない場合を試す | 隙間がなく、重複は永続化された commit より後だけ。**一周分先で止まっている場合は `NotFound` になる**（課題 1 の (b) を採用したら、欠損なしに変える） | P0 |
+| D2 未 commit のまま再起動 | 受信済み、未 commit の batch がある状態で止める。止め方は、`shutdown_timeout` が切れる正常な shutdown と、runtime の drop（crash 相当）の 2 通り。writer が一周分先で止まっている場合と、そうでない場合を試す | 隙間がなく、重複は永続化された commit より後だけ。**一周分先で止まっている場合は `NotFound` になる。`retain_uncommitted` を使えば欠損しない**（どちらも確かめる） | P0 |
 | D3 同じ process での再接続 | 未 commit の batch を持ったまま `Subscription` を drop し、同じ名前で購読し直す | 永続化の有無に関係なく、最新の commit から再開する。tail が commit を越えていれば `NotFound` | P2 |
 | D4 process kill | 下記 | 異常終了の判定基準（§2.1） | P2 |
 | D5 設定を変えて再起動 | M、R、`warm_segments` を世代ごとに変える（S と D は変えられない） | D1 と同じ | P2 |
@@ -517,7 +517,7 @@ CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_PROFILE_RELEASE_OVERFLOW_CHECK
 | P0 | T0 | crate の修正（課題 1〜4）。e2e テストではないが、最初に直す | なし | 完了 |
 | P0 | T1 | テストの土台、Checker、A（reader なし）、PR の CI | T0 | 完了 |
 | P0 | T2 | B（Blocking の uploader） | T1 | 完了 |
-| P0 | T3 | D1 / D2（再起動） | T2。T3d は課題 1 の (b) の方針にも依存 | 進行中 |
+| P0 | T3 | D1 / D2（再起動）、`retain_uncommitted` | T2 | 完了 |
 | P1 | T4 | C（overwrite）、cold read の統計 | T2（consumer の thread を使う） | 未着手 |
 | P1 | T5 | S（soak）、`nightly.yml` | T2、T4（S2 の viewer で Lossy の判定を使う） | 未着手 |
 | P2 | T6 | 条件の matrix、E、複数 producer、B5 | T2、T4、T5（nightly） | 未着手 |
@@ -535,7 +535,7 @@ e2e の harness は使わず、小さな再現テストを `src/tests/` に置�
   - `NotFound` は、対処しない限り再起動しても続く。続け方（欠損を記録し、**同じ名前のまま `StartAt::Oldest`** で作り直し、処理した位置を commit する）を `Ring::reader` と `StartAt::Committed` の doc に書き、実際に再開できて、次からは `Committed` で始められることもテストする。
   - **レコードが失われていなくても `NotFound` になることがある**。commit があるセグメントの残りが padding だけで、tail がその直後まで進んでいる場合（試したところ、同じ起動の中でも開き直した後でも `NotFound` になった）。上書きされたセグメントは読めないので、失われたかどうかは区別できない。`StartAt::Oldest` で再開すれば欠損しないが、doc には「失われた」ではなく「**失われた可能性がある**」と書く。
   - `design.md` の §8.3（手順 6）を更新する。§9.8 の `NotFound` / `Lagged` の説明は、この修正で実装と一致する。
-  - **これだけでは欠損は防げない**。防ぐには (b) が要る（T3d）。
+  - **これだけでは欠損は防げない**。防ぐには `retain_uncommitted` を使う（T3d）。
 - [x] T0b. 課題 2: `Durable` の reader が、shutdown 中でもすべて読み終えたら `Closed` を返すようにする
   - 修正: `Inner::may_flush`（使っているのは `Reader::ready` だけ）が、`Closing` 中は `durable < write` のときだけ true を返すようにする。
   - テスト: `src/tests/shutdown.rs`。`Durable` の名前付き購読で、最後の commit を `recv()` が `None` を返した後に行う。長い `shutdown_timeout` でも待たずに終わり、その commit が永続化されることを確かめる。shutdown の開始時に、未 flush のデータがある場合とない場合の両方を試し、ある場合は全件届くことも確かめる。
@@ -582,7 +582,7 @@ e2e の harness は使わず、小さな再現テストを `src/tests/` に置�
 - [x] T3a. D1（正常な再起動）。世代をまたぐ Checker を作る
 - [x] T3b. D2 のうち、writer が一周分先で止まっていない場合。commit を永続化する手順も確かめる
 - [x] T3c. D2 のうち、writer が一周分先で止まっている場合。再購読が `NotFound` になり、エラーなしで欠損しないことを確かめる（T0a の確認）
-- [ ] T3d. 課題 1 の (b) を採用する場合: 再購読までの間も tail を止める方法を `design.md` で設計してから実装する。T3c の期待値を `NotFound` から欠損なしに変える
+- [x] T3d. 課題 1 の (b): commit 位置で tail を止める option `ReaderOptions::retain_uncommitted` を、`design.md` §9.10 で設計して実装した。reader がいない間も、再起動後も止める。e2e では、T3c と同じ状況でも option を使えば 1 件も失われないことを確かめる。option を使わない場合は今も `NotFound` になるので、T3c のテストも残す。unit test は `src/tests/retain.rs`（電源断と操作の順序を乱数で変えるテストを含む）
 
 #### T4 の内訳（P1）: C
 
@@ -627,11 +627,10 @@ e2e の harness は使わず、小さな再現テストを `src/tests/` に置�
 
 ## 8. 未確定事項
 
-**課題 1〜4 は T1 より前に直す**（2026-11-29 に決定、T0）。課題 1 は、提案していた (a) で進める前提にした。課題 3 は、commit の位置の終端マーカーを調べる案にした。小さな修正で済むので、timeout まで待つ挙動は残さない（§1.2、T0c）。課題 4 は、以前の案ではなく `tail_after` を使う案にした（§1.2、T0d）。
+**課題 1〜4 は T1 より前に直す**（2026-11-29 に決定、T0）。課題 1 は、まず (a) で直し、(b) は T3d で option として入れた。課題 3 は、commit の位置の終端マーカーを調べる案にした。小さな修正で済むので、timeout まで待つ挙動は残さない（§1.2、T0c）。課題 4 は、以前の案ではなく `tail_after` を使う案にした（§1.2、T0d）。
 
-残っているのは次の 4 つ。
+残っているのは次の 3 つ。
 
-1. **課題 1 の (b)（欠損自体を防ぐ）を採用するか**。(a) では欠損に気づけるだけで、防げない。提案: どの reader のためにいつまで tail を止めるかと、ヘッダの変更を設計してから判断する。T1〜T3c は、決める前に進められる。
-2. **`RingStats` に `cold_reads` と `cold_discarded` を追加してよいか**（T4c）。提案: 追加する。ないと、C2a で I6 による破棄が起きたことを確かめられない。
-3. **nightly をどこで動かすか**。候補は GitHub-hosted runner とベンチ用の固定マシン。soak は 2 テストで最大 32 GiB 書く。提案: 固定マシンではベンチの計測や SSD の寿命に影響するので、GitHub-hosted runner で始める。
-4. **PR の時間の上限を 60 秒にしてよいか**。T1d で測ると、A と harness のテストはビルド込みで Linux 8 秒、macOS 7 秒だった（§4.3）。T2b までを入れると Linux 18 秒、macOS 20 秒で、60 秒に収まっている。C 以降を足すたびに測り直す。
+1. **`RingStats` に `cold_reads` と `cold_discarded` を追加してよいか**（T4c）。提案: 追加する。ないと、C2a で I6 による破棄が起きたことを確かめられない。
+2. **nightly をどこで動かすか**。候補は GitHub-hosted runner とベンチ用の固定マシン。soak は 2 テストで最大 32 GiB 書く。提案: 固定マシンではベンチの計測や SSD の寿命に影響するので、GitHub-hosted runner で始める。
+3. **PR の時間の上限を 60 秒にしてよいか**。T1d で測ると、A と harness のテストはビルド込みで Linux 8 秒、macOS 7 秒だった（§4.3）。T2b までを入れると Linux 18 秒、macOS 20 秒で、60 秒に収まっている。C 以降を足すたびに測り直す。

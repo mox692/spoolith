@@ -71,8 +71,9 @@ impl Record<'_> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppendError {
-    /// No room until a flush completes, a blocking reader moves on, or a `SharedSlice` is
-    /// dropped. Only `try_append` returns this; `append` waits.
+    /// No room until a flush completes, a blocking reader moves on (or commits, with
+    /// `ReaderOptions::retain_uncommitted`), or a `SharedSlice` is dropped. Only `try_append`
+    /// returns this; `append` waits.
     Full,
     /// The payload is longer than `Ring::max_payload`.
     TooLarge,
@@ -537,6 +538,10 @@ impl RingDriver {
                 }
                 _ => {}
             }
+            // a commit that the writer waited for may have come, from any thread
+            if core.reader_stall_ended() {
+                inner.release_reader_stall();
+            }
             let now = Instant::now();
             // while closing, the final header waits for the named readers to commit everything
             // (or for the deadline), so that their commits are persisted with it. Checked before
@@ -686,7 +691,7 @@ impl Inner {
         Ok((pos, None))
     }
 
-    fn kick(&self) {
+    pub(crate) fn kick(&self) {
         self.kick_at.set(u64::MAX);
         self.kicked.set(true);
         if let Some(w) = self.driver_waker.take() {
@@ -744,7 +749,8 @@ impl Inner {
         self.wake_state_change();
     }
 
-    /// A blocking reader reached the position the writer is stalled on, or went away.
+    /// What the writer is stalled on (a blocking reader, or a retained commit) may have reached
+    /// the position it needs, or gone away.
     pub(crate) fn release_reader_stall(&self) {
         self.core.clear_reader_stall();
         self.waiters.wake_all();

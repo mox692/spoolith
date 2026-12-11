@@ -80,9 +80,10 @@ pub enum StartAt {
     /// The committed position of the named reader, which survives restarts (at-least-once
     /// delivery). `Oldest` if the name has never been used.
     ///
-    /// `Ring::tail` can pass this position: even a blocking reader holds the writer back only by
-    /// what it has read, not by what it has committed. Records may then be lost: a lossy reader
-    /// gets `Lagged`, and a blocking one fails to be created (see `Ring::reader`).
+    /// `Ring::tail` can pass this position, unless `ReaderOptions::retain_uncommitted` is set:
+    /// even a blocking reader holds the writer back only by what it has read, not by what it has
+    /// committed. Records may then be lost: a lossy reader gets `Lagged`, and a blocking one
+    /// fails to be created (see `Ring::reader`).
     Committed,
 }
 
@@ -97,6 +98,22 @@ pub struct ReaderOptions {
     /// (`Reader::commit_handle`). 1 to 32 bytes without NUL; at most 64 names per ring, and one
     /// live reader per name.
     pub name: Option<String>,
+    /// Keeps every record after the committed position, for a blocking reader with a name. The
+    /// writer waits rather than overwrite them, **also while there is no reader with this name,
+    /// and after a restart**. So records are never lost because they were read, or delivered by a
+    /// subscription, but not committed.
+    ///
+    /// - **Commit well before the uncommitted records add up to a disk lap.** Otherwise the writer
+    ///   waits for a commit while the consumer may be waiting for more records, forever. A
+    ///   consumer that collects records should also commit after some time.
+    /// - **A name that is no longer used stops the writer** after about a disk lap. To release its
+    ///   records, create a reader with the name but without this option. It can be dropped at
+    ///   once.
+    /// - If the reader starts after the committed position (`StartAt::Oldest` or
+    ///   `StartAt::Latest`), that position is committed: the records before it are not read.
+    /// - `Ring::open` fails with `InvalidInput` if a larger `Config::runway_segments` would not
+    ///   leave enough room for these records.
+    pub retain_uncommitted: bool,
 }
 
 /// A cursor over the records of a ring, used on the ring thread. !Send.
@@ -118,7 +135,8 @@ pub struct Reader {
 
 impl Ring {
     /// Creates a reader. Fails with `InvalidInput` if the name is invalid, already used by a
-    /// live reader, or there are too many names, or `StartAt::Committed` is used without a name.
+    /// live reader, or there are too many names, or `StartAt::Committed` is used without a name,
+    /// or `retain_uncommitted` for a reader that is lossy or has no name.
     ///
     /// A blocking reader whose committed position is older than `tail` fails with `NotFound`,
     /// because records after that position may be lost. It keeps failing, also after a restart.
@@ -132,6 +150,11 @@ impl Ring {
 pub(crate) fn new_reader(inner: &Rc<Inner>, opts: ReaderOptions) -> io::Result<Reader> {
     let core = &inner.core;
     let name = opts.name.as_deref().map(encode_name).transpose()?;
+    if opts.retain_uncommitted && (name.is_none() || opts.kind != ReaderKind::Blocking) {
+        return Err(invalid(
+            "retain_uncommitted needs a blocking reader with a name",
+        ));
+    }
     let oldest = match opts.kind {
         ReaderKind::Lossy => guard_end(inner).min(core.mem_low()),
         // never overtaken by tail, so no guard is needed
@@ -162,7 +185,7 @@ pub(crate) fn new_reader(inner: &Rc<Inner>, opts: ReaderOptions) -> io::Result<R
         ));
     }
     let commit = name
-        .map(|name| inner.claim_commit_slot(&name, pos))
+        .map(|name| inner.claim_commit_slot(&name, pos, opts.retain_uncommitted))
         .transpose()?;
     let pos = Rc::new(Cell::new(pos));
     if opts.kind == ReaderKind::Blocking {
@@ -430,7 +453,7 @@ impl Reader {
     }
 
     fn set_pos(&self, pos: u64) {
-        self.pos.set(pos);
+        let before = self.pos.replace(pos);
         if let Some(c) = &self.commit {
             c.pos.store(pos, Ordering::Relaxed);
         }
@@ -439,7 +462,9 @@ impl Reader {
                 .inner
                 .core
                 .reader_stall_at()
-                .is_some_and(|at| pos >= at)
+                // only when it gets there: the writer may still wait for a commit while this
+                // reader reads on
+                .is_some_and(|at| before < at && at <= pos)
         {
             self.inner.release_reader_stall();
         }

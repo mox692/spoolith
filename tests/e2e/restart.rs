@@ -14,7 +14,7 @@ use crate::harness::checker::{Checker, Summary};
 use crate::harness::disk::verify_disk;
 use crate::harness::record::Records;
 use crate::harness::ring::{Pace, Stop, Written, uploader_blocks, write_and_consume};
-use crate::harness::uploader::{Delay, reader_options};
+use crate::harness::uploader::{Delay, Uploader, reader_options};
 use crate::harness::watchdog::Scenario;
 use crate::harness::{MEDIUM, SMALL, Shape, runtime, watchdog};
 use crate::upload::{config, each_length, slow};
@@ -107,11 +107,11 @@ async fn append(ring: &Ring, written: &mut Written, count: u64) {
 }
 
 /// Subscribes like the uploader. Each record is an event, so that the test can stop after any.
-async fn subscribe(ring: &Ring, start: StartAt) -> io::Result<Subscription> {
+async fn subscribe(ring: &Ring, start: StartAt, retain: bool) -> io::Result<Subscription> {
     let opts = SubscribeOptions {
         reader: ReaderOptions {
             start,
-            ..reader_options(Visibility::Durable)
+            ..reader_options(Visibility::Durable, retain)
         },
         max_batch_bytes: 1,
         ..Default::default()
@@ -156,7 +156,9 @@ fn leave_uncommitted(
     let rt = runtime();
     let (sub, left) = rt.block_on(async {
         let driver = spawn_local(driver.run());
-        let mut sub = subscribe(&ring, StartAt::Committed).await.unwrap();
+        let mut sub = subscribe(&ring, StartAt::Committed, written.retain)
+            .await
+            .unwrap();
 
         append(&ring, written, STEP).await;
         ring.flush().await.unwrap();
@@ -258,9 +260,32 @@ fn uncommitted_records_come_again() {
     });
 }
 
+/// Appends until the uploader keeps the writer out of the next segment.
+async fn append_until_blocked(ring: &Ring, cfg: &Config, written: &mut Written) {
+    loop {
+        let payload = written.records.payload(written.next_id);
+        let mut res = ring.try_append(&payload);
+        if res == Err(AppendError::Full) {
+            ring.flush().await.unwrap();
+            res = ring.try_append(&payload);
+        }
+        // with everything durable, only the uploader can still be in the way
+        if res == Err(AppendError::Full) && uploader_blocks(ring, cfg, written.retain) {
+            return;
+        }
+        // full for another reason: moving to the next segment left data to flush
+        if res == Err(AppendError::Full) {
+            res = ring.append(&payload).await;
+        }
+        written.index.record(res.unwrap(), written.next_id);
+        written.next_id += 1;
+    }
+}
+
 /// Commits once, which is saved. Then receives some segments without committing, and stops
-/// receiving. The writer goes on until it has to wait for the reader, which is past the commit:
-/// `tail` has passed the commit too. Returns the commit and the id after it.
+/// receiving. The writer goes on until it has to wait for the reader, which is past the commit, so
+/// `tail` has passed the commit too. If records are retained, it waits for the commit instead.
+/// Returns the commit and the id after it.
 fn leave_a_lap_behind(
     ctx: &Scenario,
     cfg: &Config,
@@ -277,7 +302,9 @@ fn leave_a_lap_behind(
     let rt = runtime();
     let (sub, left) = rt.block_on(async {
         let driver = spawn_local(driver.run());
-        let mut sub = subscribe(&ring, StartAt::Committed).await.unwrap();
+        let mut sub = subscribe(&ring, StartAt::Committed, written.retain)
+            .await
+            .unwrap();
         append(&ring, written, 1).await;
         ring.flush().await.unwrap();
         receive(ctx, &mut sub, checker, written.next_id).await;
@@ -292,29 +319,17 @@ fn leave_a_lap_behind(
             ring.flush().await.unwrap();
             receive(ctx, &mut sub, checker, written.next_id).await;
         }
-        loop {
-            let payload = written.records.payload(written.next_id);
-            let mut res = ring.try_append(&payload);
-            if res == Err(AppendError::Full) {
-                ring.flush().await.unwrap();
-                res = ring.try_append(&payload);
-            }
-            // with everything durable, only the reader can still be in the way
-            if res == Err(AppendError::Full) && uploader_blocks(&ring, cfg) {
-                break;
-            }
-            // full for another reason: moving to the next segment left data to flush
-            if res == Err(AppendError::Full) {
-                res = ring.append(&payload).await;
-            }
-            written.index.record(res.unwrap(), written.next_id);
-            written.next_id += 1;
-        }
+        append_until_blocked(&ring, cfg, written).await;
         // the reader is ahead of what was received, by what is in the channel. All of it can be
-        // lost
+        // lost, unless it is retained
         let (tail, reader) = (ring.tail(), ring.monitor().readers()[0].pos);
         assert!(
-            left.0 < tail && tail <= reader && checker.end() <= reader,
+            if written.retain {
+                tail <= left.0
+            } else {
+                left.0 < tail && tail <= reader
+            } && left.0 + received <= checker.end()
+                && checker.end() <= reader,
             "commit={}, tail={tail}, received up to {}, reader at {reader}",
             left.0,
             checker.end()
@@ -364,7 +379,9 @@ fn lost_records_are_reported() {
                     assert!(ring.tail() > committed);
                     runtime().block_on(async {
                         let driver = spawn_local(driver.run());
-                        let err = subscribe(&ring, StartAt::Committed).await.unwrap_err();
+                        let err = subscribe(&ring, StartAt::Committed, false)
+                            .await
+                            .unwrap_err();
                         assert_eq!(err.kind(), io::ErrorKind::NotFound);
                         ring.shutdown().await.unwrap();
                         driver.await.unwrap().unwrap();
@@ -382,7 +399,7 @@ fn lost_records_are_reported() {
                 checker = Checker::new(records, seg.into(), (tail, first_id), None);
                 runtime().block_on(async {
                     let driver = spawn_local(driver.run());
-                    let mut sub = subscribe(&ring, StartAt::Oldest).await.unwrap();
+                    let mut sub = subscribe(&ring, StartAt::Oldest, false).await.unwrap();
                     receive(ctx, &mut sub, &mut checker, written.next_id).await;
                     sub.commit(checker.commit());
                     ring.shutdown().await.unwrap();
@@ -404,6 +421,78 @@ fn lost_records_are_reported() {
                 assert_eq!((uploads.restored, uploads.repeated), (Some(before), 0));
             }
             checker.finish(written.next_id, &written.index).unwrap();
+            let verified = verify_disk(ctx, &cfg, &written).unwrap();
+            assert_eq!(verified.readers[0].committed, written.end);
+            std::fs::remove_file(&cfg.path).unwrap();
+        }
+    });
+}
+
+/// Like above, but the uploader retains what it has not committed, so nothing is lost. After each
+/// restart, the writer is held back before the uploader subscribes. It then gets every record
+/// after its commit, and the writer can go on.
+#[test]
+fn retained_records_come_again() {
+    watchdog::run(|ctx| {
+        for lengths in each_length(SMALL) {
+            let cfg = config(ctx, SMALL);
+            let seed = ctx.seed;
+            let records = Records { seed, lengths };
+            let uploader = Uploader {
+                retain: true,
+                ..slow(16 << 10, Delay::Random(Duration::from_millis(2)))
+            };
+            let mut written = Written::new(records, SMALL.segment_size);
+            written.retain = true;
+            let mut checker = Checker::new(records, SMALL.segment_size.into(), (0, 0), None);
+            let mut repeated = 0;
+            for end in [End::Shutdown, End::Drop, End::Drop, End::Shutdown] {
+                ctx.stage(format!("{lengths:?}: {end:?} from {}", written.end));
+                let manual = manual_flushes(ctx, SMALL);
+                let (committed, next_id) =
+                    leave_a_lap_behind(ctx, &manual, &mut written, &mut checker, end);
+
+                // nobody has subscribed, for two runs
+                for _ in 0..2 {
+                    let (ring, driver) = ctx.open(&manual);
+                    assert_eq!(ring.recovery_info().clean_shutdown, written.clean);
+                    assert_eq!(ring.write_pos(), written.end);
+                    runtime().block_on(async {
+                        let driver = spawn_local(driver.run());
+                        append_until_blocked(&ring, &manual, &mut written).await;
+                        assert!(ring.tail() <= committed);
+                        ring.shutdown().await.unwrap();
+                        driver.await.unwrap().unwrap();
+                    });
+                    written.end = ring.write_pos();
+                    written.clean = true;
+                }
+
+                let received = checker.next_id();
+                let stop = Stop::Bytes(2 * SMALL.disk_bytes());
+                let (stats, uploads);
+                (stats, (checker, uploads)) = write_and_consume(
+                    ctx,
+                    &cfg,
+                    &mut written,
+                    stop,
+                    Pace::Free,
+                    |handle, subscribed| uploader.run(ctx, checker, handle, subscribed),
+                );
+                println!("{end:?}: {} records came again", uploads.repeated);
+                assert_eq!(
+                    (uploads.restored, uploads.repeated),
+                    (Some(committed), received - next_id)
+                );
+                assert!(uploads.repeated > 0 && stats.reader_waits > 0);
+                repeated += uploads.repeated;
+            }
+            let all = Summary {
+                received: written.next_id,
+                repeated,
+                ..Summary::default()
+            };
+            assert_eq!(checker.finish(written.next_id, &written.index), Ok(all));
             let verified = verify_disk(ctx, &cfg, &written).unwrap();
             assert_eq!(verified.readers[0].committed, written.end);
             std::fs::remove_file(&cfg.path).unwrap();

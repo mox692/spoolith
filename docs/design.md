@@ -9,6 +9,7 @@ Status: Draft / 2026-10-31 作成、2026-11-29 改訂
 - 2026-11-28: Lossy reader が Lagged になった後の再開位置を `LagPolicy` で選べるようにした。デフォルトは `tail` ちょうどではなく、slack だけ先の位置とする。tail 付近の cold read が I6 の検査に落ち続けて空回りするのを防ぐため（§9.9）。
 - 2026-11-29: loom の導入と commit 通知の検証を、Step 6 の前に行う独立した項目にした（§16.2 の L1）。commit 通知で wake を取りこぼす bug を loom で確認し、修正した（§9.8）。あわせて、Step 4 と Step 5 の実装に合わせて古い記述を直した。
 - 2026-11-30: guard の終端と `LagPolicy::Oldest` の再開位置を、tail からの固定距離ではなく「writer があと k セグメント進んだときの tail」（`tail_after(k)`）で決めるようにした。一周する前は tail が動かないのに、まだ上書きされないデータまで捨てていたため（§9.4、§9.9）。
+- 2026-11-30: 名前付きの Blocking reader で、未 commit のレコードを、再起動後も含めて上書きしない option（`retain_uncommitted`）を追加した。設定は、ヘッダのこれまで 0 だった領域に保存する（§9.10）。
 
 ---
 
@@ -201,7 +202,7 @@ mem_low = max(mem_valid_low, seg_start(write) − (M − 1)·S)        // satura
 |---|---|
 | I1 | `tail ≤ mem_low ≤ durable ≤ inflight_end ≤ write` |
 | I2 (runway) | `write − durable ≤ R·S`：未永続化データは常に runway に収まる |
-| I3 | writer がセグメント g に入るとき、メモリスロット `g mod M` の lease 数は 0 で、すべての blocking reader の `pos` が `tail(g·S)` 以上 |
+| I3 | writer がセグメント g に入るとき、メモリスロット `g mod M` の lease 数は 0 で、すべての blocking reader の `pos` と、保護しているすべての名前の committed（§9.10）が `tail(g·S)` 以上 |
 | I4 | ヘッダの `head` / `prev_head` は常にレコード境界 |
 | I5 | in-flight な FlushJob は同時に高々 1 つ |
 | I6 (cold read) | cold read の結果を使ってよいのは、ring thread が完了を受け取った時点で「読んだセグメントの先頭 ≥ tail」のときだけ |
@@ -295,6 +296,7 @@ struct Header {
     range_crc: u32,            // data[prev_head, head) の crc32c
     reader_count: u32,
     readers: [ReaderSlot; MAX_READERS],   // { name: [u8; 32], committed: u64 } × 64 個 ≒ 2.5 KiB
+    retained: u64,             // bit i: readers[i] の commit より後を上書きしない（§9.10）
     header_crc: u32,           // ここまでの crc32c
 }
 ```
@@ -823,11 +825,11 @@ while let Some(ev) = sub.recv().await {
 - `CommitHandle::commit(pos)` は、名前ごとの `AtomicU64` に `fetch_max(pos, Release)` を行い、値が進んだら driver に通知する。どの thread からでも呼べる。
 - commit の値は flush 時のヘッダ snapshot に含まれる。データが無くても、commit が変われば header-only flush を行う。
 - 復旧後は `StartAt::Committed` で committed から再開する（at-least-once）。committed がメモリ window より古ければ、cold read から始まる。tail より古ければ、Lossy は `Lagged` になり、Blocking は作成に失敗する（`NotFound`）。
-  - Blocking reader でも起こる。tail を止めるのは reader の読み取り位置で、commit ではないため。
+  - Blocking reader でも起こる。`retain_uncommitted`（§9.10）を使わなければ、tail を止めるのは reader の読み取り位置で、commit ではないため。
   - 失われたレコードがなくても `NotFound` になることがある（commit の後が padding だけで、tail がその直後にある場合）。上書きされたセグメントは読めないので、区別できない。
   - `NotFound` は再起動しても続く。残りを読むには、同じ名前のまま `StartAt::Oldest` で作り直す。その reader が commit すれば、次からは `StartAt::Committed` で再開できる。
 - reader 名とスロットの対応はヘッダに保存する（最大 `MAX_READERS` 個）。
-- 「Blocking reader が commit 位置まで tail を止める」option（再起動後の replay を保証する）は必要になったら追加する。
+- commit 位置より後を上書きさせないようにするには、`retain_uncommitted` を使う（§9.10）。
 
 **driver への通知**
 
@@ -878,6 +880,36 @@ pub enum LagPolicy {
 - `Oldest` の slack の目安: `slack_segments·S ≫ cold read の所要時間（p99）× W + cold_readahead·S`。slack を大きくすると、再開から次の Lagged までの時間（約 `slack_segments·S / (W − Rd)`）が延びる。その代わり、1 回の gap が大きくなる。
 - `Hot` / `Latest` は、ボトルネックが下流（`Rd` そのもの）にある場合は効果がない。再び遅れていき、約 `H·S / (W − Rd)` ごとに一周分近くを一度に捨てることになる。
 - Lossy reader の `StartAt::Oldest` も、作成直後に Lagged にならないように `min(tail_after(cold_guard_segments), mem_low)` から始める。Blocking reader は `tail` から始める。
+
+### 9.10 未 commit のレコードの保護（`retain_uncommitted`）
+
+Blocking reader が tail を止めるのは、reader が生きている間だけで、基準は読み取り位置（`pos`）になる。そのため、読んだが commit していないレコードや、購読の channel に残っているレコードは、上書きされることがある。再起動から再購読までの間は、tail を止めるものがない。`ReaderOptions::retain_uncommitted` を true にすると、**その名前の commit 位置より後のレコードを、writer は上書きしない**。at-least-once を、一周分の遅れと再起動をまたいで保証するための option。
+
+**動作**
+
+- 名前付きの Blocking reader だけで使える（それ以外は `InvalidInput`）。デフォルトは false。consumer が commit しなければ writer が止まるので、明示的に選ばせる。
+- writer がセグメント g に入る条件（I3）に、「保護するすべての名前で `committed ≥ tail(g·S)`」を加える。満たさなければ `Stall::Reader` で待つ。
+- **保護は reader の生存期間に依存しない**。reader を drop しても、再起動しても続く。再起動後は、誰かが購読する前から効く。
+- **解除**: 同じ名前で、`retain_uncommitted` を false にして reader を作る（kind は問わない。作ってすぐ drop してもよい）。consumer をやめたのに解除しないと、一周した後に writer は止まり続ける。
+- **開始位置**: 保護する reader を作ると、committed を開始位置まで進める（`fetch_max`）。`Oldest` / `Latest` で後ろから始めるのは、それより前を読まないと選んだことになる。進めないと、読むものがないのに古い commit が writer を止め続ける。`NotFound` の後に `Oldest` で作り直す場合も同じ。
+- **commit の間隔**: consumer は、一周分（約 `H·S`）より十分小さい単位で commit しなければならない。まとめる量をそれより大きくし、時間でも区切らないと、writer は commit を、consumer は次のレコードを待って deadlock する。
+
+**crash との関係**
+
+- driver は、`refresh_commits()` から `prepare_flush()` までの間に await しない。よってヘッダの committed は、writer が今の tail まで進むことを許した committed 以上になる。ヘッダの tail は writer の tail 以下（§3.4）なので、保護している名前では、**どのヘッダでも `tail ≤ committed`** が成り立つ。§8.2 の主張 1 より、`[tail, head)` は上書きされていない。
+- 復旧で `prev_head` に戻る場合も、tail と committed の両方を `head` 以下にするので、この関係は変わらない。
+- 例外は R を増やして開き直す場合。H が減り、tail が committed を越えることがある。上書きはまだ起きていないので、open を `InvalidInput` で失敗させ、ファイルのヘッダは変えない。元の R で開くか、commit を進めるか、保護を解除してから変更する。
+
+**永続化**
+
+- ヘッダの `readers` の後に、保護する名前の bitmap（`retained: u64`、bit i = `readers[i]`）を置く。この領域は、これまで必ず 0 で書かれていた。**既存のファイルは「すべて保護しない」と読める**ので、version は変えない。
+- 古い version の crate で開いて書き込むと、bitmap は 0 に戻り、保護が外れる。
+- 設定が変わったら、commit だけが変わったときと同じように、`flush_interval` 後に header-only flush を行う。先にデータの flush があれば、それに載る。どちらより前に crash した場合は設定も失われるが、その間に上書きも起きていない（上書きには flush が必要で、flush すれば設定も載る）。
+
+**stall の解除**
+
+- commit は任意の thread から届く。既存の通知（§9.8）で driver を起こし、`arm` の後に、待っている位置まですべての reader と commit が進んだかを調べ、進んでいれば writer を起こす。「`arm` してから値を読む」順序は commit の永続化と同じなので、取りこぼさない理由も同じ。
+- reader の `pos` は ring thread で進むので、待っている位置を**越えたときだけ** writer を起こす。commit を待っている間は reader がその位置より先を読み続けるので、`pos` が先にあるたびに起こすと、1 件読むたびに writer が無駄に再試行する。
 
 ---
 

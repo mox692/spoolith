@@ -16,8 +16,10 @@ pub(crate) const FLAG_CHECKSUM_PER_RECORD: u32 = 1 << 1;
 // Field offsets
 const OFF_READERS: usize = 88;
 const READER_SLOT_SIZE: usize = READER_NAME_LEN + 8;
+/// Bit i: `ReaderSlot::retain` of reader i. Files written before this existed have zeros here.
+const OFF_RETAINED: usize = OFF_READERS + MAX_READERS * READER_SLOT_SIZE;
 const OFF_CRC: usize = HEADER_SIZE - 4;
-const _: () = assert!(OFF_READERS + MAX_READERS * READER_SLOT_SIZE <= OFF_CRC);
+const _: () = assert!(OFF_RETAINED + 8 <= OFF_CRC && MAX_READERS <= 64);
 
 pub(crate) type HeaderBuf = [u8; HEADER_SIZE];
 
@@ -25,6 +27,8 @@ pub(crate) type HeaderBuf = [u8; HEADER_SIZE];
 pub(crate) struct ReaderSlot {
     pub name: [u8; READER_NAME_LEN],
     pub committed: u64,
+    /// Records after `committed` must not be overwritten, whether a reader exists or not.
+    pub retain: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +93,9 @@ impl Header {
             w.bytes(&r.name);
             w.u64(r.committed);
         }
+        let retained = self.readers.iter().enumerate();
+        let retained = retained.fold(0, |bits, (i, r)| bits | u64::from(r.retain) << i);
+        buf[OFF_RETAINED..][..8].copy_from_slice(&retained.to_le_bytes());
         let crc = crc32c::crc32c(&buf[..OFF_CRC]);
         buf[OFF_CRC..].copy_from_slice(&crc.to_le_bytes());
     }
@@ -120,10 +127,16 @@ impl Header {
         if reader_count > MAX_READERS {
             return None;
         }
+        let retained = Reader {
+            buf,
+            off: OFF_RETAINED,
+        }
+        .u64();
         h.readers = (0..reader_count)
-            .map(|_| ReaderSlot {
+            .map(|i| ReaderSlot {
                 name: r.bytes(),
                 committed: r.u64(),
+                retain: retained >> i & 1 == 1,
             })
             .collect();
         Some(h)
@@ -217,13 +230,14 @@ mod tests {
             prev_head: 12000 * 8,
             tail: 4096,
             range_crc: 0xdead_beef,
-            readers: vec![
-                ReaderSlot {
+            readers: (0..MAX_READERS)
+                .map(|i| ReaderSlot {
                     name,
-                    committed: 99
-                };
-                MAX_READERS
-            ],
+                    committed: 99,
+                    // including the first and the last one
+                    retain: i % 3 == 0,
+                })
+                .collect(),
         }
     }
 
@@ -237,6 +251,18 @@ mod tests {
     fn roundtrip() {
         let h = sample(3);
         assert_eq!(Header::decode(&encode(&h)), Some(h));
+    }
+
+    /// Files written before readers could retain records have zeros there
+    #[test]
+    fn nothing_is_retained_in_old_files() {
+        let mut h = sample(3);
+        let mut buf = encode(&h);
+        buf[OFF_RETAINED..OFF_CRC].fill(0);
+        let crc = crc32c::crc32c(&buf[..OFF_CRC]);
+        buf[OFF_CRC..].copy_from_slice(&crc.to_le_bytes());
+        h.readers.iter_mut().for_each(|r| r.retain = false);
+        assert_eq!(Header::decode(&buf), Some(h));
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::io;
 use std::rc::{Rc, Weak};
 
-use crate::config::{ChecksumMode, Config};
+use crate::config::{ChecksumMode, Config, invalid};
 use crate::frame::{CorruptFrame, FRAME_HDR, Frame, decode, frame_len, record_crc};
 use crate::header::{
     FLAG_CHECKSUM_PER_RECORD, FLAG_CLEAN_SHUTDOWN, Header, MAX_READERS, ReaderSlot,
@@ -13,7 +13,7 @@ use crate::header::{
 use crate::io::{FlushJob, Storage};
 use crate::lease::{Lease, Leases};
 use crate::loom::sync::Arc;
-use crate::loom::sync::atomic::Ordering;
+use crate::loom::sync::atomic::{AtomicU64, Ordering};
 use crate::memory::RingMemory;
 use crate::monitor::Mirror;
 use crate::pos::Geometry;
@@ -123,7 +123,12 @@ pub(crate) struct RingCore {
     clean_written: Cell<bool>,
     /// Positions of the blocking readers. A reader unregisters by dropping its `Rc`.
     blocking_readers: RefCell<Vec<Weak<Cell<u64>>>>,
-    /// Set while the writer is stalled on a blocking reader: the position the readers must reach.
+    /// The commits that the writer must not move `tail` past, by reader slot.
+    retained: RefCell<Vec<(usize, Arc<AtomicU64>)>>,
+    /// A slot was changed to retain records, or not to, since `take_retain_changed`.
+    retain_changed: Cell<bool>,
+    /// Set while the writer is stalled on a blocking reader or a retained commit: the position
+    /// they must reach.
     reader_stall_at: Cell<Option<u64>>,
     leases: Arc<Leases>,
     /// Set while the writer is stalled on a lease: the start of the segment it wants to enter.
@@ -139,7 +144,23 @@ impl RingCore {
         let mem = Arc::new(RingMemory::new(geo.mem_len() as usize));
         // SAFETY: mem was just created and has not been shared with any other thread.
         let rec = unsafe { recovery::recover(storage, cfg, &geo, &mem)? };
-        Ok(RingCore::from_recovered(cfg, geo, mem, rec))
+        let recovered_tail = rec.tail;
+        let core = RingCore::from_recovered(cfg, geo, mem, rec);
+        // A larger R leaves less history, which can move tail past records that must be kept.
+        // Nothing is overwritten yet. A commit that was already behind tail is no reason to
+        // refuse: its records are lost, and its reader will get an error.
+        let kept = recovered_tail..core.tail();
+        let readers = core.readers.borrow();
+        if readers
+            .iter()
+            .any(|r| r.retain && kept.contains(&r.committed))
+        {
+            return Err(invalid(
+                "runway_segments is too large to keep the records retained for a reader",
+            ));
+        }
+        drop(readers);
+        Ok(core)
     }
 
     fn from_recovered(
@@ -170,6 +191,7 @@ impl RingCore {
                 name: r.name,
                 // not raised to tail: a commit older than tail tells that records may be lost
                 committed: r.committed.min(head),
+                retain: r.retain,
             })
             .collect();
         let core = RingCore {
@@ -208,6 +230,8 @@ impl RingCore {
             clean_requested: Cell::new(false),
             clean_written: Cell::new(false),
             blocking_readers: RefCell::new(Vec::new()),
+            retained: RefCell::default(),
+            retain_changed: Cell::new(false),
             reader_stall_at: Cell::new(None),
             leases: Arc::new(Leases::new(geo.mem_segs() as usize)),
             lease_stall_at: Cell::new(None),
@@ -298,8 +322,11 @@ impl RingCore {
         Ok(())
     }
 
+    /// The writer must not move `tail` past this.
     fn min_blocking_pos(&self) -> u64 {
-        let mut min = u64::MAX;
+        let retained = self.retained.borrow();
+        let commits = retained.iter().map(|(_, c)| c.load(Ordering::Acquire));
+        let mut min = commits.min().unwrap_or(u64::MAX);
         self.blocking_readers
             .borrow_mut()
             .retain(|r| match r.upgrade() {
@@ -323,7 +350,13 @@ impl RingCore {
         self.reader_stall_at.get()
     }
 
-    /// A blocking reader reached `reader_stall_at` (or went away); the writer may retry.
+    /// The writer is stalled on a blocking reader or a retained commit, but need not be any more.
+    pub fn reader_stall_ended(&self) -> bool {
+        let at = self.reader_stall_at.get();
+        at.is_some_and(|at| self.min_blocking_pos() >= at)
+    }
+
+    /// `reader_stall_at` may have been reached, or no longer matter; the writer may retry.
     pub fn clear_reader_stall(&self) {
         self.reader_stall_at.set(None);
     }
@@ -643,6 +676,24 @@ impl RingCore {
         slot.committed = committed;
         self.header_dirty.set(true);
         true
+    }
+
+    /// Keeps the records after `commit`, the commit of slot `index`, or no longer (None).
+    pub fn set_retained(&self, index: usize, commit: Option<Arc<AtomicU64>>) {
+        let retain = commit.is_some();
+        let mut retained = self.retained.borrow_mut();
+        retained.retain(|(i, _)| *i != index);
+        retained.extend(commit.map(|c| (index, c)));
+        let slot = &mut self.readers.borrow_mut()[index];
+        if slot.retain != retain {
+            slot.retain = retain;
+            self.header_dirty.set(true);
+            self.retain_changed.set(true);
+        }
+    }
+
+    pub fn take_retain_changed(&self) -> bool {
+        self.retain_changed.take()
     }
 
     /// The tail of the on-disk header (`[disk_tail, durable)` is readable on disk).

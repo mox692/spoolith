@@ -175,10 +175,13 @@ fn new_slot(mirror: &Mirror, slot: &ReaderSlot) -> CommitSlot {
 
 /// The slots restored from the header.
 pub(crate) fn commit_slots(core: &RingCore) -> Vec<CommitSlot> {
-    core.reader_slots()
-        .iter()
-        .map(|s| new_slot(core.mirror(), s))
-        .collect()
+    let slots = core.reader_slots();
+    let commits: Vec<_> = slots.iter().map(|s| new_slot(core.mirror(), s)).collect();
+    for (i, commit) in commits.iter().enumerate() {
+        // before any append: there may be no reader for a long time
+        core.set_retained(i, slots[i].retain.then(|| commit.committed.clone()));
+    }
+    commits
 }
 
 impl Inner {
@@ -188,11 +191,13 @@ impl Inner {
         Some(self.commits.borrow()[index].committed())
     }
 
-    /// Claims the slot of `name` for a new reader at `pos`, creating the slot if needed.
+    /// Claims the slot of `name` for a new reader at `pos`, creating the slot if needed. With
+    /// `retain`, the records after its commit are kept from now on; without it, no longer.
     pub(crate) fn claim_commit_slot(
         &self,
         name: &[u8; READER_NAME_LEN],
         pos: u64,
+        retain: bool,
     ) -> io::Result<Claim> {
         let index = match self.slot_index(name) {
             Some(i) => i,
@@ -200,6 +205,7 @@ impl Inner {
                 let slot = ReaderSlot {
                     name: *name,
                     committed: pos,
+                    retain: false,
                 };
                 let i = self
                     .core
@@ -217,6 +223,16 @@ impl Inner {
             return Err(invalid("a reader with this name already exists"));
         }
         slot.pos.store(pos, Ordering::Relaxed);
+        if retain {
+            // Starting later means not to read what is before. An older commit would stop the
+            // writer, with nothing left to read and commit.
+            slot.committed.fetch_max(pos, Ordering::Release);
+        }
+        self.core
+            .set_retained(index, retain.then(|| slot.committed.clone()));
+        // it may have changed the commit, what to write to the header, and what the writer
+        // waits for
+        self.kick();
         Ok(Claim {
             index,
             handle: CommitHandle::new(slot, &self.commit_wake),
@@ -239,11 +255,11 @@ impl Inner {
             .all(|s| s.settled(write) || self.core.nothing_after(s.committed()))
     }
 
-    /// Copies the commits into the next header. Returns whether any changed. A commit past the
-    /// write position is meaningless and is clamped.
+    /// Copies the commits into the next header. Returns whether any changed, or whether its
+    /// records are retained. A commit past the write position is meaningless and is clamped.
     pub(crate) fn refresh_commits(&self) -> bool {
         let write = self.core.write_pos();
-        let mut changed = false;
+        let mut changed = self.core.take_retain_changed();
         for (i, slot) in self.commits.borrow().iter().enumerate() {
             let committed = slot.committed().min(write);
             changed |= self.core.set_committed(i, committed);

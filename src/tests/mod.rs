@@ -15,6 +15,7 @@ mod loom_lease;
 mod monitor;
 mod reader;
 mod remote;
+mod retain;
 mod ring;
 mod shared;
 mod shutdown;
