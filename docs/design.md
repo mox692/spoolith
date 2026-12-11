@@ -1,6 +1,6 @@
 # spoolith 設計書: ディスク永続化付きリングバッファ
 
-Status: Draft / 2026-10-31 作成、2026-11-29 改訂
+Status: Draft / 2026-10-31 作成、2026-12-11 改訂
 
 改訂履歴:
 
@@ -10,6 +10,7 @@ Status: Draft / 2026-10-31 作成、2026-11-29 改訂
 - 2026-11-29: loom の導入と commit 通知の検証を、Step 6 の前に行う独立した項目にした（§16.2 の L1）。commit 通知で wake を取りこぼす bug を loom で確認し、修正した（§9.8）。あわせて、Step 4 と Step 5 の実装に合わせて古い記述を直した。
 - 2026-11-30: guard の終端と `LagPolicy::Oldest` の再開位置を、tail からの固定距離ではなく「writer があと k セグメント進んだときの tail」（`tail_after(k)`）で決めるようにした。一周する前は tail が動かないのに、まだ上書きされないデータまで捨てていたため（§9.4、§9.9）。
 - 2026-11-30: 名前付きの Blocking reader で、未 commit のレコードを、再起動後も含めて上書きしない option（`retain_uncommitted`）を追加した。設定は、ヘッダのこれまで 0 だった領域に保存する（§9.10）。
+- 2026-12-11: Step 6（`SharedSlice`、lease、`Delivery::Shared`）の実装に合わせて記述を直した。writer の wake は `AtomicWaker` ではなく waker のリストにした。`append` で待つ task は複数あり、どれもキャンセルされうるので、最後の waker だけでは他の task が起きないため（§6.4）。
 
 ---
 
@@ -372,7 +373,7 @@ fn try_append(&self, payload: &[u8]) -> Result<u64, Stall> {
   2. 収まらない場合は、次のセグメント g に入れるかを **移動前に** 確認する:
      - `seg_start(g) ≤ durable + R·S` でなければ `Stall::Durability`（移動した時点で I2 が破れないように、移動後の位置で判定する）
      - `leases[g mod M] == 0`（Acquire load）でなければ `Stall::Lease`
-     - `tail(seg_start(g)) ≤ min(blocking reader の pos)` でなければ `Stall::Reader`
+     - `tail(seg_start(g)) ≤ min(blocking reader の pos、保護している名前の committed（§9.10）)` でなければ `Stall::Reader`
      - すべて満たしたら、現在位置に終端マーカーを書き（`write < seg_end` のとき）、`write = seg_start(g)` にして `tail` と `mem_low` を更新する
      - 移動した後で `seg_start(g) + need > durable + R·S` なら `Stall::Durability`。移動の条件を `seg_start(g) + need ≤ durable + R·S` にすると、R = 1 で `write == durable` のときに flush するものが無く、永久に進めなくなる。先に移動しておけば、終端マーカーまでを flush した時点で `durable = seg_start(g)` となり、必ず収まる。
   3. `limit` を再計算する
@@ -384,7 +385,7 @@ fn try_append(&self, payload: &[u8]) -> Result<u64, Stall> {
 | Stall | 待つ対象 | 起こし方 |
 |---|---|---|
 | `Durability` | flush の完了 | flush driver が完了処理の中で local waker を wake する |
-| `Lease(slot)` | 他 thread で `SharedSlice` が drop されること | `AtomicWaker`。`fetch_sub` で 1 → 0 になったら wake する（writer は waker を登録した **後に** lease 数をもう一度確認し、wake の取りこぼしを防ぐ） |
+| `Lease(slot)` | 他 thread で `SharedSlice` が drop されること | waker のリスト（`Mutex<Vec<Waker>>`）と `armed`（`AtomicBool`）。`fetch_sub` で 1 → 0 になったら、`armed.swap(false)` が true のときだけリストを取り出してすべて wake する。writer は waker を登録し、`armed.swap(true)` をした **後に** lease 数をもう一度確認し、wake の取りこぼしを防ぐ。`append` で待つ task は複数あり、どれもキャンセルされうるので、waker を 1 つしか持たない `AtomicWaker` では足りない |
 | `Reader` | blocking reader が前進すること（ディスクを一周分遅れたときだけ起きる） | reader が pos を更新したときに local waker を wake する |
 
 Stall している間は user の ingest loop が止まるので channel が詰まり、producer は `send().await` で待つことになる。これが自然な backpressure になる。
@@ -508,7 +509,7 @@ fn flush_thread(storage: impl Storage, mem: Arc<RingMemory>, rx: std::sync::mpsc
 2. **ヘッダ**: ring thread が値として snapshot を作り、job に move する。共有された可変のヘッダは存在しない。
 3. **位置**: ring thread の `Cell`。他 thread へは `AtomicU64` の mirror を Relaxed store で公開する（`RingMonitor`。観測専用で、値どうしの整合性も、ring メモリへのアクセスの安全性も保証しない）。
 4. **commit**: 任意の thread から `AtomicU64::fetch_max` で更新し、ring thread が snapshot 時に Acquire load する。driver への通知は `armed`（`AtomicBool`）と `Notify` で行う（§9.8）。
-5. **lease**（未実装、Step 6）: `AtomicU32` + `AtomicWaker` で管理する。
+5. **lease**: メモリスロットごとの `AtomicU32` で数える。取るのは ring thread だけで、返すのは任意の thread（§9.6）。
 6. **cold read のバッファ**: ReadJob に move して I/O backend へ渡し、完了通知で戻ってくる。同時に 2 者が触ることはない。
 
 → append と hot read の経路で取る Mutex は **ゼロ**。
@@ -518,6 +519,7 @@ Mutex を使うのは、次の hot path 以外の箇所だけ:
 - read thread の間で ReadJob の queue を共有するとき（§7.3）
 - `RingMonitor` の名前付き reader の一覧（名前を初めて使うときと、`readers()` を呼ぶときだけ）
 - commit の通知に使う `tokio::sync::Notify` の内部。`armed` により、driver が待つたびに高々 1 回しか通知しない（§9.8）
+- lease の返却を待つ waker のリスト。取るのは、`Stall::Lease` で待ち始める `append` と、`armed` のときに最後の lease を返した thread だけ（§6.4）
 
 ring thread 内の wake には、single-thread 用の `Cell<Option<Waker>>` を自作して使う。
 
@@ -677,15 +679,15 @@ struct ReadJob {
 struct ColdCursor {
     inflight: VecDeque<Inflight>,                     // セグメントの順に消費する（完了の順ではない）
     next_issue: u64,                                  // 次に発行するセグメントの先頭（論理位置）
-    current: Option<Chunk>,                           // いま parse している chunk
+    current: Option<Arc<ColdChunk>>,                  // いま parse している chunk。SharedSlice も持てる
     ..
 }
 
-struct Chunk { seg: u64, buf: Box<[u8]> }
+struct ColdChunk { seg: u64, buf: Box<[u8]>, pool: Arc<BufPool> }   // drop でバッファを pool に返す
 ```
 
-- バッファは固定サイズ（S）で、pool で再利用する。今は chunk が ring thread から出ないので、pool は `RefCell<Vec<Box<[u8]>>>` で足りる。
-- cold の `SharedSlice`（6c）では、chunk を `Arc` で共有し、pool への返却が他 thread からも起こる。そのときに pool を lock-free な queue（`crossbeam-queue::ArrayQueue`）に変える。
+- バッファは固定サイズ（S）で、pool（`BufPool`）で再利用する。chunk は `Arc` で cold の `SharedSlice`（§9.6）と共有するので、最後の参照が drop されるのは任意の thread になる。そのため pool は lock-free な queue（`crossbeam-queue::ArrayQueue`）で、空きのバッファを `cold_max_inflight` 個まで残す。それ以上は解放する。
+- pool の空きを待つ処理は無い（空なら新しく確保する）。そのため loom の対象にしていない。
 - バッファの整列は O_DIRECT（Step 7）で入れる。
 - 完了処理（ring thread）:
   1. **I6 の検査**: `seg_start(chunk.start) ≥ tail` でなければ、その chunk と後続の先読みを捨てる。Lossy reader なら `Lagged` を返し、`LagPolicy` で決まる位置から読み直す（§9.9）。
@@ -729,7 +731,7 @@ impl Reader {                                    // !Send
     /// payload の合計が max_bytes に届くまで、まとめて処理する（最低 1 件）
     pub fn read_batch_with(&mut self, max_bytes: usize, f: impl FnMut(Record<'_>)) -> Result<usize, ReadError>;
 
-    /// （未実装、6a）他 thread に zero-copy で渡せるスライス（セグメント内の連続したレコード列）
+    /// 他 thread に zero-copy で渡せるスライス（セグメント内の連続したレコード列。最低 1 件）
     pub fn next_shared(&mut self, max_bytes: usize) -> Result<Option<SharedSlice>, ReadError>;
 
     pub fn position(&self) -> u64;
@@ -747,8 +749,6 @@ impl Record<'_> { pub fn next_pos(&self) -> u64; }               // commit に�
 
 ### 9.6 他の runtime への受け渡し
 
-`SharedSlice` と lease は未実装（Step 6）。今の remote reader は、レコードを `Batch` にコピーして送る（§9.7）。
-
 | 方法 | コピー回数 | writer への影響 | 向いている用途 |
 |---|---|---|---|
 | `read_batch_with` の中でバッファにコピーし、channel で送る | 1 回 | なし | 小さいレコード、下流が遅い場合、Lossy |
@@ -757,34 +757,38 @@ impl Record<'_> { pub fn next_pos(&self) -> u64; }               // commit に�
 | local でそのまま処理する（軽い処理のみ） | 0 回 | なし | フィルタ、ルーティング |
 
 ```rust
-pub struct SharedSlice {            // Send + Sync
+pub struct SharedSlice {            // Send + Sync。ring を閉じた後も有効
     backing: Backing,
+    off: usize,                     // start の、backing 内のオフセット
     start: u64,                     // 論理位置（同一セグメント内、レコード境界）
     end: u64,
 }
 enum Backing {
-    Hot { mem: Arc<RingMemory>, shared: Arc<Shared>, slot: u32 },   // メモリスロットの lease を持つ
-    Cold(Arc<ColdChunk>),                                            // バッファを共有するだけ
+    Hot { mem: Arc<RingMemory>, _lease: Lease },   // メモリスロットの lease を持つ
+    Cold(Arc<ColdChunk>),                          // バッファを共有するだけ
 }
 impl SharedSlice {
     pub fn records(&self) -> impl Iterator<Item = Record<'_>>;
+    pub fn start_pos(&self) -> u64;
     pub fn end_pos(&self) -> u64;   // commit 用
 }
-impl Drop for SharedSlice {
+
+struct Lease { leases: Arc<Leases>, slot: usize }
+impl Drop for Lease {
     fn drop(&mut self) {
-        if let Backing::Hot { shared, slot, .. } = &self.backing {
-            if shared.leases[*slot as usize].fetch_sub(1, Ordering::Release) == 1 {
-                shared.lease_waker.wake();      // writer が待っていなければほぼコストはかからない
-            }
+        if self.leases.counts[self.slot].fetch_sub(1, Ordering::Release) == 1 {
+            self.leases.wake_waiting();     // armed でなければ lock を取らない（§6.4）
         }
     }
 }
 ```
 
-- lease の取得（`fetch_add`）は ring thread がスライスごとに 1 回行う（バッチで償却される）。lease の配列はメモリスロット（M 個）の分だけあればよい。
-- writer は **セグメントに入るときだけ** `leases[slot].load(Acquire) == 0` を確認する。同じセグメント内では、lease されているバイトは常に `write` より前にあり、そのスロットが再利用されるまで書き換わらない。
+- lease の取得（`fetch_add`、Relaxed）は ring thread がスライスごとに 1 回行う（バッチで償却される）。lease の数はメモリスロット（M 個）の分だけあればよい。
+- writer は **セグメントに入るときだけ** `counts[slot].load(Acquire) == 0` を確認する。同じセグメント内では、lease されているバイトは常に `write` より前にあり、そのスロットが再利用されるまで書き換わらない。
 - Release / Acquire により「consumer の読み取り → writer の上書き」の happens-before が成立する。
-- hot の lease は長く保持しないこと。下流は処理が終わったらすぐ drop し、長期間保持したいなら `to_vec` する。保持し続けると、いずれ writer が止まる（lease 保持時間を metrics にする）。cold の `SharedSlice` は writer に影響しない。
+- `next_shared` は、メモリ window にあれば hot、cold read 中なら cold のスライスを返す。`read_with` と同じく、hot と cold の切り替えは呼び出し側から区別しない。
+- hot の lease は長く保持しないこと。reader の種類（Lossy でも）にかかわらず、保持している間はそのメモリスロットを再利用できず、いずれ writer が止まる。下流は処理が終わったらすぐ drop し、長期間保持したいならコピーする。（未実装）lease 保持時間を metrics にする。
+- cold の `SharedSlice` は writer に影響しない。ただし、小さなスライスでもセグメント 1 つ分のバッファを持ち、保持されている chunk の数は `cold_max_inflight` では制限されない。
 
 ### 9.7 remote reader（pump パターン）
 
@@ -797,7 +801,9 @@ let mut sub = handle.subscribe(SubscribeOptions {
         visibility: Visibility::Durable,
         start: StartAt::Committed,
         lag_policy: LagPolicy::Oldest { slack_segments: 32 },    // Lossy のみ（§9.9）
+        ..Default::default()
     },
+    delivery: Delivery::Copy,                                    // 既定。Shared はコピーしない
     max_batch_bytes: 256 << 10,
     capacity: 4,                                                 // pump と consumer の間に溜める Event の数
 }).await?;
@@ -815,7 +821,9 @@ while let Some(ev) = sub.recv().await {
 }
 ```
 
-- 今の配送はコピーだけ。`Delivery::{Copy, Shared}` は 6d で入れる。
+- 配送方式は `Delivery` で選ぶ。`Batch` は、どちらの方式でも `records()` / `end_pos()` で読める。
+  - `Copy`（既定）: pump がレコードを `Batch` にコピーする。batch は ring に影響しない。
+  - `Shared`: pump が `next_shared` の `SharedSlice` をそのまま送る。batch は 1 セグメント内のレコードだけになる。**遅い consumer は、reader が Lossy でも writer を止めうる**。メモリ上のレコードの batch は、channel で待っているものも含めて、drop されるまでそのメモリスロットの再利用を止めるため（§9.6）。次の batch を待つ前に drop する。購読を drop しても解放される。ディスクから読んだ batch は writer を止めない。
 - エラー無しに `None` で終わるのは、ring が閉じて全件を配り終えたときだけ。ディスク上に未配信のレコードが残ったときは、`Event::Error(ReadError::Unreachable)` を送ってから終わる。
 - 内部の流れ: control channel で ring thread に登録要求を送る → ring thread 上で pump task を `spawn_local` する → bounded mpsc で `Event` を流す。下流が詰まると pump が await で止まる。Lossy なら reader は cold に落ち、さらにディスクを一周分遅れると `Lagged` になる。Blocking ならディスクを一周分遅れたところで writer が止まる。
 - （未実装）local reader を外から起動するための `handle.spawn_local(|ctx| async move { .. })`（closure は Send、生成される future は !Send でよい。`tokio_util::task::LocalPoolHandle::spawn_pinned` と同じ形）。
@@ -925,11 +933,12 @@ Blocking reader が tail を止めるのは、reader が生きている間だけ
 | reader committed | 任意 thread | ring thread（snapshot）、任意（観測用） | `AtomicU64::fetch_max`（Release）/ load（Acquire。観測用は Relaxed） |
 | 生きている `CommitHandle` の数 | 任意 thread | ring thread | `AtomicUsize` |
 | commit の通知 | 任意 thread | ring thread | `AtomicBool`（`armed`）+ `tokio::sync::Notify`（§9.8） |
-| メモリスロットの lease（未実装、6a） | ring thread (+1)、任意 thread (−1) | ring thread | `AtomicU32` + `AtomicWaker` |
+| メモリスロットの lease | ring thread (+1)、任意 thread (−1) | ring thread | `AtomicU32`（取得は Relaxed、返却は Release、確認は Acquire） |
+| lease の返却の通知 | 任意 thread（最後の lease を返した thread） | ring thread（`append`） | `AtomicBool`（`armed`）+ `Mutex<Vec<Waker>>`（§6.4） |
 | FlushJob / header snapshot | ring thread | I/O backend | move（`std::sync::mpsc`） |
-| ReadJob / cold read のバッファ | ring thread ⇄ read thread | ring thread（reader） | move（job と oneshot）。6c で consumer とも `Arc<ColdChunk>` で共有する |
+| ReadJob / cold read のバッファ | ring thread ⇄ read thread | ring thread（reader）、cold の SharedSlice 保持者 | move（job と oneshot）。完了後は `Arc<ColdChunk>` で consumer と共有する |
 | ReadJob の queue | ring thread | read thread | `std::sync::mpsc`（受信側は read thread の間で `Mutex` により共有） |
-| バッファの pool | ring thread | ring thread | `RefCell<Vec<_>>`。6c で他 thread から返却するようになったら `crossbeam-queue::ArrayQueue` |
+| バッファの pool | 任意 thread（`ColdChunk` の drop） | ring thread | `crossbeam-queue::ArrayQueue` |
 | flush / cold read の完了 | I/O backend | ring thread | `tokio::sync::oneshot` |
 | subscribe の要求 | 任意 thread | ring thread | `tokio::sync::mpsc`（unbounded）。返事は `oneshot` |
 | 購読の Event | ring thread（pump） | consumer | `tokio::sync::mpsc`（bounded） |
@@ -938,7 +947,7 @@ Blocking reader が tail を止めるのは、reader が生きている間だけ
 
 検証の分担:
 
-- **loom**: 自前の atomic で組んだ protocol。commit の通知（L1）と lease（6b）が対象。6c で空き待ちの通知などを自作したら、それも加える。
+- **loom**: 自前の atomic で組んだ protocol。commit の通知（L1）と lease（6b）が対象。lease のテストは、本物の `Leases` / `Lease` を使い、ring メモリを loom の `UnsafeCell` で模す。バッファの pool は `ArrayQueue` をそのまま使い、空き待ちも無いので対象外。
 - **Miri / TSan**: 実物のコードを thread 込みで動かす。ring メモリの貸し出し（flush、`SharedSlice`）が主な対象。
 - **loom の対象外**: 観測用の mirror（値どうしの整合性を保証しない）、同期を std / tokio に任せている箇所（`Mutex`、channel、`oneshot`、flush の貸し出し）、ring thread 内だけの wake。
 
@@ -1277,13 +1286,14 @@ src/
     prealloc.rs   事前確保（ZeroFill / Fallocate）                                  [済]
     sim.rs        SimDisk / SimStorage（クラッシュと I/O エラーの注入）、HeldReads（cold read の完了の制御）  [済]
     (SimBackend)  flush の遅延の注入（§7.3）                                        [未]
-  reader.rs       local reader（Lossy / Blocking、Visibility、LagPolicy）。next_shared は 6a  [一部]
+  reader.rs       local reader（Lossy / Blocking、Visibility、LagPolicy、next_shared）  [済]
   commit.rs       CommitHandle、commit の永続化と driver への通知                    [済]
   monitor.rs      RingMonitor（他 thread から位置を観測する）                       [済]
-  remote.rs       RingHandle、Subscription、pump。Delivery::Shared は 6d            [一部]
-  cold.rs         cold read（ディスクからの読み出し）。chunk の共有は 6c            [一部]
+  remote.rs       RingHandle、Subscription、pump、Delivery                          [済]
+  cold.rs         cold read（ディスクからの読み出し）、chunk の共有                  [済]
   loom/           std（と tokio の Notify）と loom の型を切り替える                 [済]
-  shared.rs       SharedSlice（zero-copy の受け渡し、lease の寿命管理）             [未]
+  shared.rs       SharedSlice（zero-copy の受け渡し）、BufPool、ColdChunk           [済]
+  lease.rs        メモリスロットの lease と、返却を待つ append の wake              [済]
   io/direct.rs    O_DIRECT backend、sync_file_range / fadvise                       [未]
   io/uring.rs     io_uring backend                                                  [未]
 ```
@@ -1301,7 +1311,7 @@ src/
 | M2 | 4 | reader（Lossy / Blocking）、remote pump、commit の永続化 | 完了 |
 | M3 | 5 | cold read（`LagPolicy` と `cold_guard_segments` を含む、§9.9）、Blocking reader の本来の挙動、graceful shutdown | 完了 |
 | M3 | L1 | loom の導入と commit 通知の検証・修正（Step 6 の前に行う） | 完了 |
-| M3 | 6 | SharedSlice（zero-copy の受け渡し）、`Delivery::Shared` | 未着手（下記） |
+| M3 | 6 | SharedSlice（zero-copy の受け渡し）、`Delivery::Shared` | 完了 |
 | 後回し | 7 | O_DIRECT、事前確保の Linux 向けの方式、sync_file_range / fadvise | 一部（`Preallocate::Fallocate` は実装済み） |
 | 後回し | 8 | io_uring | 未着手 |
 
@@ -1324,13 +1334,13 @@ src/
 - [x] 4c. Blocking reader: 暫定で、reader の pos がメモリ window から外れるセグメント移動を `Stall::Reader` で止める。reader が進んだら writer を起こす（§6.3、§6.4）
 - [x] 4d. commit の永続化: `CommitHandle`（Send、`fetch_max`）、ヘッダの reader 名とスロット（最大 `MAX_READERS`）、commit だけが変わったときの header-only flush、復旧後の `StartAt::Committed`（§7.1、§9.8）
 - [x] 4e. 位置の atomic mirror: write / durable / tail / mem_low / reader の pos を `AtomicU64` で公開し、他 thread から観測できるようにする（§7.4 の 3、§9.1）
-- [x] 4f. remote reader: `RingHandle`（Send）、control channel、`subscribe` と pump task、`Event::{Data, Lagged}`。配送はコピーだけ（`Delivery` enum はまだ無い。`Delivery::Shared` は SharedSlice が要るので Step 6）（§9.7）
+- [x] 4f. remote reader: `RingHandle`（Send）、control channel、`subscribe` と pump task、`Event::{Data, Lagged}`。配送はコピーだけ（`Delivery::Shared` は SharedSlice が要るので 6d で入れた）（§9.7）
 
 #### Step 5 の内訳
 
 1 項目 = 1 commit。5a → 5b の順に依存し、5c〜5e は 5b の後なら順不同。5f は 5c の後（どちらもシャットダウンの手順を変える）。
 
-- [x] 5a. cold read の I/O 経路: `ReadJob` と、flush とは別の queue で動く cold read 用 thread（`ReadThreads`）、固定サイズバッファの pool（バッファの整列は Step 7 で入れる。Step 5 ではバッファが ring thread から出ないので、単一 thread 用でよい。他 thread への返却は 6c で入れる）。テスト用に、cold read の完了を止めておいて任意の順で返せる仕組み（`HeldReads`）と、read の I/O エラーの注入を入れる（§7.3、§9.4）
+- [x] 5a. cold read の I/O 経路: `ReadJob` と、flush とは別の queue で動く cold read 用 thread（`ReadThreads`）、固定サイズバッファの pool（バッファの整列は Step 7 で入れる。Step 5 ではバッファが ring thread から出ないので、単一 thread 用でよい。他 thread への返却は 6c で入れた）。テスト用に、cold read の完了を止めておいて任意の順で返せる仕組み（`HeldReads`）と、read の I/O エラーの注入を入れる（§7.3、§9.4）
 - [x] 5b. Reader の cold read: `tail ≤ pos < mem_low` の reader が chunk（1 セグメント、`cold_chunk` = S）を発行し、`cold_readahead` 個を先読みする。全体の in-flight は `cold_max_inflight` で抑える。完了時に I6 の検査をし、通った chunk から `read_with` / `read_batch_with` で読む。`pos ≥ mem_low` になったら hot に戻る。`ready()` は chunk の完了も待つ。Lossy の `Lagged` の判定を `pos < mem_low` から `pos < tail` に変え、再開位置は暫定で tail とする（5d で `LagPolicy` に置き換えた）。テストは、完了の順序とクラッシュを混ぜる proptest（cold read 競合テスト）で、I6 に落ちた chunk を使わないことと、読めた内容が oracle と一致することを確かめる（§9.3、§9.4）
 - [x] 5c. cold read のエラーとシャットダウン: I/O エラーは 2 回リトライしてから `ReadError::Io` を返す（writer と他の reader には影響しない）。shutdown では in-flight の完了を待ってから read thread を閉じる（発行を止める時点は 5f で変えた）。remote pump は `Event::Error` で伝える（§13）
 - [x] 5d. `LagPolicy` と `cold_guard_segments`: Lossy reader の再開位置を `ReaderOptions::lag_policy`（`Oldest { slack_segments }` / `Hot` / `Latest`）で選ぶ。tail から `cold_guard_segments` 以内には cold read を発行せず、その時点で `Lagged` にする（§9.4、§9.9）
@@ -1354,10 +1364,16 @@ Step 6 から独立した項目。対象の commit 通知がすでに master に
 
 1 項目 = 1 commit。6a → 6b → 6c → 6d の順に依存する。6b は L1 で導入した仕組みを使う。
 
-- [ ] 6a. hot の `SharedSlice` と lease: メモリスロットごとの lease 数（`AtomicU32` × M）、`Reader::next_shared(max_bytes)`（セグメント内の連続したレコード列に lease を付けて返す）、`SharedSlice::{records, end_pos}`、drop での lease の返却。writer はセグメントに入るときだけ lease を確認し、残っていれば `Stall::Lease` で止まる。他 thread で最後の lease が返ったら writer を起こす（waker を登録してから lease 数を確認し直し、wake の取りこぼしを防ぐ）（§6.3、§6.4、§9.6）
-- [ ] 6b. lease の検証: L1 で導入した仕組みを使い、lease の返却と writer の待機の protocol を loom で検査する。`AtomicWaker` も `src/loom/` で loom の型（`loom::future::AtomicWaker`）に差し替える。確かめるのは、最後の lease が返ったときに writer の wake を取りこぼさないことと、consumer の読み取りが writer の上書きより先に終わること（ring メモリは loom の `UnsafeCell` で模す）。他 thread が `SharedSlice` を読んでいる間に writer がスロットを再利用しないことを、実物のコードでも Miri / TSan で確かめる（§9.6）
-- [ ] 6c. cold の `SharedSlice`: cold read の chunk を `Arc` で共有して `SharedSlice` にする（writer には影響しない）。バッファの pool への返却が他 thread から起こるので、5a の pool を lock-free な queue に変える。`ArrayQueue` をそのまま使うだけなら loom の対象にしない。空き待ちの通知などを自作する場合は、loom の対象にする（§9.4、§9.6）
-- [ ] 6d. `Delivery::Shared`: remote pump の配送方式に `Delivery::{Copy, Shared}` を入れ、`Shared` では `SharedSlice` をコピーせずに送る。`Event::Data` の中身（`Batch`）は、どちらの方式でも `records()` / `end_pos()` で読めるようにする（§9.7）
+- [x] 6a. hot の `SharedSlice` と lease: メモリスロットごとの lease 数（`AtomicU32` × M）、`Reader::next_shared(max_bytes)`（セグメント内の連続したレコード列に lease を付けて返す）、`SharedSlice::{records, start_pos, end_pos}`、drop での lease の返却。writer はセグメントに入るときだけ lease を確認し、残っていれば `Stall::Lease` で止まる。他 thread で最後の lease が返ったら writer を起こす（waker を登録してから lease 数を確認し直し、wake の取りこぼしを防ぐ）（§6.3、§6.4、§9.6）
+  - **設計からの変更**: `AtomicWaker` ではなく waker のリストにした。`append` で待つ task は複数あり、どれもキャンセルされうるので、最後に登録した waker だけでは他の task が起きない（通常のテストと loom で確認した）。
+  - `cold_sim` の proptest でも、保持中のスライスの中身が変わらないことを操作のたびに確かめる。
+- [x] 6b. lease の検証: lease の返却と writer の待機の protocol を loom で検査する（`src/tests/loom_lease.rs` の 5 件。本物の `Leases` / `Lease` を使い、ring メモリは loom の `UnsafeCell` で模す）。確かめるのは、最後の lease が返ったときに writer の wake を取りこぼさないこと、別のスロットの返却で早く起こされても自分のスロットで起こされること、待っている複数の append がすべて起きることと、consumer の読み取りが writer の上書きより先に終わること。他 thread が `SharedSlice` を読んでいる間に writer がスロットを再利用しないことを、実物のコードでも Miri / TSan で確かめる（`src/tests/shared.rs` の `consumers_race_with_the_writer`）（§9.6）
+  - わざと入れた bug で確かめた。writer が lease を無視する bug は Miri と TSan が、lease の返却を Relaxed にする bug は 3 つすべてが検出した。`is_free` の load を Relaxed にする bug は loom と TSan だけが検出し、Miri（3 seed）は検出しなかった。
+  - TSan は CI に入っていない（手元の macOS arm64 で確認した。`docs/ci.md` §2.8）。
+- [x] 6c. cold の `SharedSlice`: cold read の chunk を `Arc` で共有して `SharedSlice` にする（writer には影響しない）。バッファの pool への返却が他 thread から起こるので、5a の pool を lock-free な queue（`ArrayQueue`）に変えた。空き待ちの通知は無いので loom の対象にしない（§9.4、§9.6）
+- [x] 6d. `Delivery::Shared`: remote pump の配送方式に `Delivery::{Copy, Shared}` を入れ、`Shared` では `SharedSlice` をコピーせずに送る。`Event::Data` の中身（`Batch`）は、どちらの方式でも `records()` / `end_pos()` で読める（§9.7）
+  - `Shared` では、遅い consumer が Lossy の reader でも writer を止めうる（§9.7）。
+  - `SubscribeOptions` に公開フィールド `delivery` が増えたので、全フィールドを指定していたコードは `..Default::default()` が要る。
 
 #### 区切りの意味
 
@@ -1365,7 +1381,7 @@ Step 6 から独立した項目。対象の commit 通知がすでに master に
 - **M2**（完了）: tokio に組み込み、ライブラリとして使える形にする。append / barrier（ingest は user 側）、reader（Lossy / Blocking）、remote pump、commit の永続化まで。この時点では cold read がまだ無く、メモリ window より遅れた reader は暫定的に次の扱いだった（M3 の Step 5 で置き換えた）。
   - Lossy reader は `Lagged` を受け取る。
   - Blocking reader は、メモリ window の位置で writer を止める。
-- **M3**（cold read と L1 まで完了。残りは Step 6）: cold read と SharedSlice が入る。設計のうち buffered I/O の部分（§12.5 の Phase 1）が揃う。
+- **M3**（完了）: cold read と SharedSlice が入る。設計のうち buffered I/O の部分（§12.5 の Phase 1）が揃う。
 - **後回し**: O_DIRECT と io_uring（Step 7, 8）。Step 7 のうち、sync_file_range / fadvise と事前確保の Fallocate は buffered I/O でも使え、規模も小さいので、M3 の後に単独で入れてもよい。
 
 #### この区切りにした理由
@@ -1374,4 +1390,4 @@ Step 6 から独立した項目。対象の commit 通知がすでに master に
 - M2 で区切る: ここで end-to-end に使えるようになる。
 - M3 で区切る: cold read と SharedSlice は、どちらも「読み出し用バッファと lease の寿命管理」の話で、まとめた方が楽。loom は、すでにある commit 通知の検証にも使うので、L1 として SharedSlice より先に導入した。
 
-次は Step 6 へ進む。
+M3 までで、buffered I/O の部分は揃った。残りは後回しにした Step 7、8。
