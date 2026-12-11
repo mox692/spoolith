@@ -33,6 +33,7 @@ pub enum Delay {
 #[derive(Clone, Copy, Debug)]
 pub struct Uploader {
     pub visibility: Visibility,
+    pub retain: bool,
     /// Uploads once the payloads add up to this,
     pub max_bytes: usize,
     /// or this long after the first one came. Without it, what does not add up to `max_bytes`
@@ -75,12 +76,13 @@ struct State<'a> {
 }
 
 /// The options of the uploader's reader.
-pub fn reader_options(visibility: Visibility) -> ReaderOptions {
+pub fn reader_options(visibility: Visibility, retain_uncommitted: bool) -> ReaderOptions {
     ReaderOptions {
         kind: ReaderKind::Blocking,
         visibility,
         start: StartAt::Committed,
         name: Some(UPLOADER.into()),
+        retain_uncommitted,
         ..Default::default()
     }
 }
@@ -107,7 +109,7 @@ impl Uploader {
             }
             let sub = handle
                 .subscribe(SubscribeOptions {
-                    reader: reader_options(self.visibility),
+                    reader: reader_options(self.visibility, self.retain),
                     max_batch_bytes: self.max_batch_bytes,
                     capacity: self.capacity,
                     ..Default::default()

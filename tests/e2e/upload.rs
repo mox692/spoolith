@@ -36,6 +36,7 @@ fn upload(
     let seed = ctx.seed;
     let records = Records { seed, lengths };
     let mut written = Written::new(records, cfg.segment_size);
+    written.retain = uploader.retain;
     let count = records.count_for(bytes);
     let stop = Stop::Records(count);
     let checker = Checker::new(records, cfg.segment_size.into(), (0, 0), None);
@@ -95,6 +96,7 @@ fn fast_uploader(shape: Shape, visibility: Visibility, change: fn(&mut Config)) 
         for lengths in each_length(shape) {
             let uploader = Uploader {
                 visibility,
+                retain: false,
                 // never reached, so it uploads because it does not wait any longer
                 max_bytes: usize::MAX,
                 linger: Some(Duration::from_millis(5)),
@@ -160,6 +162,7 @@ fn slow_uploader(shape: Shape, bytes: u64, uploader: Uploader) {
 pub fn slow(max_bytes: usize, delay: Delay) -> Uploader {
     Uploader {
         visibility: Visibility::Durable,
+        retain: false,
         max_bytes,
         linger: Some(Duration::from_millis(20)),
         delay,
@@ -196,6 +199,22 @@ fn slow_uploader_written() {
         ..slow_small()
     };
     slow_uploader(SMALL, 2 * MIB, uploader);
+}
+
+/// The writer waits for the uploader to commit, and not only to read
+#[test]
+fn slow_uploader_retained() {
+    let uploader = Uploader {
+        retain: true,
+        ..slow_small()
+    };
+    slow_uploader(SMALL, 2 * MIB, uploader);
+    let delay = Delay::Fixed(Duration::from_millis(10));
+    let uploader = Uploader {
+        retain: true,
+        ..slow(512 * KIB, delay)
+    };
+    slow_uploader(MEDIUM, 40 * MIB, uploader);
 }
 
 /// The smallest and the largest runway
@@ -259,6 +278,7 @@ fn no_linger(shape: Shape, bytes: u64) {
             for lengths in each_length(shape) {
                 let uploader = Uploader {
                     visibility,
+                    retain: false,
                     // 3 uploads take 6/7 of the records and a few batches, which are small
                     // compared to the last 1/7
                     max_bytes: bytes as usize * 2 / 7,

@@ -26,6 +26,8 @@ pub struct Written {
     pub end: u64,
     /// The last run ended with a clean shutdown.
     pub clean: bool,
+    /// The uploader uses `retain_uncommitted`, so it holds back the writer by its commit.
+    pub retain: bool,
 }
 
 impl Written {
@@ -36,6 +38,7 @@ impl Written {
             next_id: 0,
             end: 0,
             clean: false,
+            retain: false,
         }
     }
 }
@@ -66,7 +69,7 @@ pub enum Pace {
 pub struct Stats {
     /// Appends that had to wait.
     pub full: u64,
-    /// Those that waited for the uploader to read on.
+    /// Those that waited for the uploader to read on, or to commit if it retains records.
     pub reader_waits: u64,
     /// How often the uploader caught up after a burst.
     pub catch_ups: u64,
@@ -168,11 +171,11 @@ async fn ingest(
         let mut res = ring.try_append(&payload);
         if res == Err(AppendError::Full) {
             stats.full += 1;
-            if uploader_blocks(ring, cfg) {
+            if uploader_blocks(ring, cfg, written.retain) {
                 // with everything durable, only the uploader can still be in the way
                 ring.flush().await.unwrap();
                 res = ring.try_append(&payload);
-                if res == Err(AppendError::Full) && uploader_blocks(ring, cfg) {
+                if res == Err(AppendError::Full) && uploader_blocks(ring, cfg, written.retain) {
                     stats.reader_waits += 1;
                     waited = true;
                 }
@@ -205,7 +208,7 @@ async fn wait_for_uploader(ring: &Ring, distance: u64) {
 }
 
 /// The uploader is so far behind that the writer cannot enter the next segment.
-pub fn uploader_blocks(ring: &Ring, cfg: &Config) -> bool {
+pub fn uploader_blocks(ring: &Ring, cfg: &Config, retain: bool) -> bool {
     let seg = u64::from(cfg.segment_size);
     let history = u64::from(cfg.disk_segments - 1 - cfg.runway_segments) * seg;
     let next_tail = ring
@@ -215,5 +218,5 @@ pub fn uploader_blocks(ring: &Ring, cfg: &Config) -> bool {
     let readers = ring.monitor().readers();
     readers
         .iter()
-        .any(|r| r.name == UPLOADER && r.pos < next_tail)
+        .any(|r| r.name == UPLOADER && if retain { r.committed } else { r.pos } < next_tail)
 }
