@@ -7,8 +7,8 @@ GitHub Actions を前提とする。目的は「通常のテストを毎 PR で�
 | 項目 | 現状 | CI への影響 |
 |---|---|---|
 | unsafe | `src/memory.rs`（`alloc_zeroed` / raw ptr / `write_volatile` / `slice_mut`）、`core.rs` `recovery.rs` `io/mod.rs` の呼び出し側 | Miri / ASan の主対象 |
-| スレッド | flush thread（`ThreadBackend`）が ring メモリを writer と共有する（設計 §7.4）。cold read 用の thread（`ReadThreads`）は、バッファを move で受け渡す。`CommitHandle` / `RingMonitor` / `RingHandle` / `Subscription` は他 thread から使われる | Miri / TSan の対象（ASan はメモリ安全性だけで、データ競合は検出しない） |
-| atomic | commit の通知（`src/commit.rs` の `committed` / `handles` / `armed`）と、観測用の mirror（`src/monitor.rs`、Relaxed）。lease の `AtomicU32` は未実装（設計 §16.2 の 6a） | commit の通知は loom で検査している。lease も対象にする（6b）。mirror は対象外（§2.7） |
+| スレッド | flush thread（`ThreadBackend`）が ring メモリを writer と共有する（設計 §7.4）。cold read 用の thread（`ReadThreads`）は、バッファを move で受け渡す。`CommitHandle` / `RingMonitor` / `RingHandle` / `Subscription` / `SharedSlice` は他 thread から使われる。hot の `SharedSlice` は、lease を持ったまま他 thread で ring メモリを読む | Miri / TSan の対象（ASan はメモリ安全性だけで、データ競合は検出しない） |
+| atomic | commit の通知（`src/commit.rs` の `committed` / `handles` / `armed`）、lease（`src/lease.rs` の `counts` / `armed`）と、観測用の mirror（`src/monitor.rs`、Relaxed） | commit の通知と lease は loom で検査している。mirror は対象外（§2.7） |
 | I/O | `rustix` で pwrite / fdatasync、`tempfile` を使う file backend テスト | Miri は isolation 無効化が必要 |
 | 既存テスト | unit（`src/**` の `#[cfg(test)]`、`src/tests/*`）、integration（`tests/local_runtime.rs`、`tests/e2e/`）、proptest（`crash_sim`、`cold_sim`）、`examples/` | そのまま流用 |
 
@@ -66,13 +66,14 @@ GitHub Actions を前提とする。目的は「通常のテストを毎 PR で�
 | 対象 | 時期 | 確かめること |
 |---|---|---|
 | commit の通知（`armed` / `committed` / `handles`） | 導入済み（L1） | driver が commit や最後の handle の drop を取りこぼさないこと。`commits_settled()` の後の `refresh_commits()` が、最後の commit を読むこと（設計 §9.8） |
-| lease | 6b | writer の wake を取りこぼさないこと。consumer の読み取りが writer の上書きより先に終わること |
-| cold read のバッファ pool | 6c | 空き待ちの通知などを自作した場合だけ。`ArrayQueue` をそのまま使うなら対象外 |
+| lease（`src/tests/loom_lease.rs`） | 導入済み（6b） | writer の wake を取りこぼさないこと（別のスロットの返却で早く起こされた場合と、複数の append が待つ場合を含む）。consumer の読み取りが writer の上書きより先に終わること（ring メモリは loom の `UnsafeCell` で模す） |
 
 - 対象外:
   - 観測用の mirror: Relaxed で、値どうしの整合性を保証しない。
   - flush のメモリ貸し出し、read thread、remote の channel: 同期を std / tokio に任せている。loom では channel もモデルに置き換わるので、実物のコードを Miri / TSan で動かす。
   - `WakerList` と driver の `kick`: ring thread 内だけで使う。
+  - cold read のバッファの pool: `ArrayQueue` をそのまま使い、空きを待つ処理も無い。
+  - writer が lease を無視しないこと: 本物の writer は loom のモデルに載らない。実物のコードを Miri / TSan で動かして確かめる（`src/tests/shared.rs` の `consumers_race_with_the_writer`）。
 - 構成:
   - loom は `[target.'cfg(loom)'.dev-dependencies]` に置く。`cfg(loom)` は `Cargo.toml` の `[lints.rust]` で `unexpected_cfgs` に登録している。
   - `src/loom/` が、通常は std の型を、`cfg(all(test, loom))` のときは loom の型を export する。他 thread と共有する atomic と `Arc` などは、`crate::loom::sync` から使う。
@@ -81,17 +82,17 @@ GitHub Actions を前提とする。目的は「通常のテストを毎 PR で�
 - 実行: `RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 cargo test --lib --release --target-dir target/loom loom_`
   - loom の型は `loom::model` の外では使えないので、`loom_` で絞り、通常のテストは一緒に実行しない。
   - `--target-dir` は、通常のビルドのキャッシュと分けるため（省略できる）。
-  - `LOOM_MAX_PREEMPTIONS` は状態爆発を抑えるための上限で、それを超える回数の preemption を含む interleaving は検査されない。3 なら 4 件で約 1 秒。上限なしでは、2 thread のテスト 2 件はすぐ終わるが、3 thread のテストは、1 件が約 110 秒かかり、もう 1 件は終わる前に打ち切った。
+  - `LOOM_MAX_PREEMPTIONS` は状態爆発を抑えるための上限で、それを超える回数の preemption を含む interleaving は検査されない。3 なら 9 件で約 2 秒（release build の後、手元の macOS で）。上限なしでは、2 thread のテスト 2 件はすぐ終わるが、3 thread のテストは、1 件が約 110 秒かかり、もう 1 件は終わる前に打ち切った。
   - deadlock を検出すると、loom の後始末の途中で process が abort することがある。その場合は残りのテストが実行されないので、1 件ずつ実行して確かめる。
 - 制約: `Notify` などの tokio の型は、loom のテストで直接使わない。
   - `--cfg loom` は依存の tokio にも効く。ただし、tokio が loom の型に切り替わるのは tokio 自身のテストだけ（`cfg(all(test, loom))`）で、依存として使うと std の型のままになる（tokio 1.54.1 で確認）。そのため、loom は `Notify` の内部を追跡できない。
   - `src/loom/mocked.rs` の `Notify` は、待つ前に来た通知を 1 つ残す（permit）モデル。待てる task は 1 つだけ。tokio の `Notify` 自体は検証の対象外。
-  - 6b では、ring メモリへのアクセスを loom の `UnsafeCell` で模す。
+  - lease のテストでは、ring メモリへのアクセスを loom の `UnsafeCell` で模す。
 
 ### 2.8 追加で有効なもの（提案、すべて未導入）
 | 種別 | 内容 | 頻度 |
 |---|---|---|
-| ThreadSanitizer | `-Zsanitizer=thread -Zbuild-std`、実スレッドでの data race 検出（flush thread と writer、commit。6a の後は `SharedSlice` と writer も） | nightly |
+| ThreadSanitizer | `-Zsanitizer=thread -Zbuild-std`、実スレッドでの data race 検出（flush thread と writer、commit、`SharedSlice` と writer）。6b では手元（macOS arm64）で全ライブラリテストを実行し、わざと入れた lease の bug 3 種類をすべて検出した。Miri（3 seed）は、`is_free` の load を Relaxed にする bug を検出しなかった | nightly |
 | MSan | 未初期化読み。`-Zbuild-std` が必要で運用コスト大 → 当面見送り | - |
 | cargo-fuzz | frame / header / recovery の decode にランダム入力（破損ファイルからの復旧が落ちないこと） | nightly（短時間） |
 | cargo-deny / audit | 依存の脆弱性・ライセンス | 週次 |
@@ -146,7 +147,7 @@ loom は、preemption の上限を 3 にすれば短時間で終わるので、P
 1. **Phase 1**（MSRV 以外は完了）: `lint` / unit・integration テスト（matrix）/ MSRV。
 2. **Phase 2**（Miri は完了、ASan は未導入）: Miri / ASan。
 3. **Phase 3**（未着手）: `nightly.yml`（long proptest / many-seeds / TSan）。
-4. **Phase 4**（完了。設計 §16.2 の L1）: `src/loom/`、loom のテスト、CI のジョブを導入し、commit 通知を検証した。lease のテストは 6b で追加する。
+4. **Phase 4**（完了。設計 §16.2 の L1）: `src/loom/`、loom のテスト、CI のジョブを導入し、commit 通知を検証した。lease のテストは 6b で追加した。
 5. **Phase 5**（未着手）: coverage、cargo-deny、fuzz。
 
 ## 4. 運用ルール（方針）
