@@ -16,7 +16,7 @@ Records are buffered in memory and flushed to a fixed-size file, overwriting the
 
 ```toml
 [dependencies]
-spoolith = { git = "https://github.com/mox692/spoolith" }
+spoolith = "0.1"
 tokio = { version = "1", features = ["rt", "time"] }
 ```
 
