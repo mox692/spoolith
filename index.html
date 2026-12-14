@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:">
+  <title>spoolith benchmarks</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header>
+    <h1>spoolith benchmarks</h1>
+    <p>Measured on dedicated machines. See also the <a href="instructions/">instruction counts</a> from CI, and the <a href="https://github.com/mox692/spoolith">source</a>.</p>
+  </header>
+  <main>
+    <p id="message" role="status">Loading…</p>
+    <noscript><p>This page needs JavaScript.</p></noscript>
+    <div id="content" hidden>
+      <section aria-labelledby="machines-title">
+        <h2 id="machines-title">Machines</h2>
+        <div class="scroll"><table id="machines"></table></div>
+      </section>
+
+      <form id="filters" aria-label="Filters">
+        <label>Range <select id="range"></select></label>
+        <label class="wide">Case <select id="case"></select></label>
+        <label>Metric <select id="metric"></select></label>
+        <label>Values
+          <select id="mode">
+            <option value="absolute">Absolute</option>
+            <option value="ratio">Relative to baseline</option>
+          </select>
+        </label>
+        <label>Baseline <select id="baseline"></select></label>
+      </form>
+
+      <section class="card" aria-labelledby="trend-title">
+        <h2 id="trend-title"></h2>
+        <p id="trend-note" class="note"></p>
+        <div id="legend" role="group" aria-label="Show or hide machines"></div>
+        <div id="trend" class="chart"></div>
+        <p class="note key">
+          <span>Whiskers: min to max of the repeated runs</span>
+          <span><b class="worse">▲</b> worse than usual</span>
+          <span><b class="better">✓</b> better than usual</span>
+          <span><b>◆</b> environment changed (kernel, rustc, …)</span>
+          <span>Click a commit, or use ← → and Enter, to compare machines at it</span>
+        </p>
+        <details>
+          <summary>Show as a table</summary>
+          <div class="scroll"><table id="values"></table></div>
+        </details>
+      </section>
+
+      <section class="card" aria-labelledby="commit-title">
+        <h2 id="commit-title">Machines at one commit</h2>
+        <label>Commit <select id="commit"></select></label>
+        <div id="bars" class="chart"></div>
+      </section>
+
+      <section class="card" aria-labelledby="alerts-title">
+        <h2 id="alerts-title"></h2>
+        <p class="note">Compared with the median of up to 10 earlier results of the same machine, over all cases. Only the main metrics are checked.</p>
+        <div class="scroll"><table id="alerts"></table></div>
+      </section>
+    </div>
+  </main>
+  <div id="tooltip" hidden></div>
+</body>
+</html>
